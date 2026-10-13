@@ -1790,7 +1790,9 @@ def kernel_signal(
         If :obj:`None` (the default), the kernel is made just large enough
         to leave out no more than one part in a million of the charge
         created at any depth, or is a single pixel if charge does not
-        diffuse.
+        diffuse,
+        and a :class:`ValueError` is raised if that takes more than 101
+        pixels, which usually means that a width is in the wrong unit.
 
     Examples
     --------
@@ -2400,7 +2402,9 @@ class AbstractSensorMaterial(
             photon was absorbed in.
             If :obj:`None` (the default), the kernel is made just large enough
             to leave out no more than one part in a million of the charge,
-            or is a single pixel if charge does not diffuse.
+            or is a single pixel if charge does not diffuse,
+            and a :class:`ValueError` is raised if that takes more than 101
+            pixels, which usually means that a width is in the wrong unit.
         """
 
     @abc.abstractmethod
