@@ -3518,7 +3518,8 @@ class AbstractSequentialSystem(
         mesh
             Whether to find where the diffraction orders of the meshes which
             support the thin-film filters of this system land on the sensor,
-            which takes three more traces of the rays after each filter.
+            which takes two more traces of the rays after each filter, one
+            for the first order along each axis of its mesh.
         """
         if wavelength is None:
             wavelength = self.grid_input.wavelength
