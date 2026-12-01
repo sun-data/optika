@@ -682,6 +682,144 @@ def test_blazed_rulings_spacing_local() -> None:
     )
 
 
+def test_blazed_rulings_period_tangential() -> None:
+    """
+    Where the planes of the rulings are not perpendicular to the surface,
+    the depth of the grooves follows their period along the surface, so the
+    rulings are the same as rulings whose planes are perpendicular to the
+    surface with that period.
+    """
+    angle_tilt = 30 * u.deg
+    normal = na.Cartesian3dVectorArray(
+        x=-np.sin(angle_tilt),
+        y=0,
+        z=-np.cos(angle_tilt),
+    )
+    spacing = 1 * u.um
+    direction = na.Cartesian3dVectorArray(1, 0, 0)
+    tangent = direction - (direction @ normal) * normal
+    kwargs = dict(
+        angle_blaze=3 * u.deg,
+        angle_antiblaze=12 * u.deg,
+        diffraction_order=na.ScalarArray(np.arange(-3, 4), axes="m"),
+    )
+    rulings = optika.rulings.BlazedRulings(
+        spacing=optika.rulings.ConstantRulingSpacing(
+            constant=spacing,
+            normal=direction,
+        ),
+        **kwargs,
+    )
+    rulings_tangential = optika.rulings.BlazedRulings(
+        spacing=optika.rulings.ConstantRulingSpacing(
+            constant=spacing / tangent.length,
+            normal=tangent / tangent.length,
+        ),
+        **kwargs,
+    )
+    rays = _rays(_wavelength_blazed, _direction_oblique)
+    result = rulings.efficiency(rays, normal)
+    expected = rulings_tangential.efficiency(rays, normal)
+    assert np.allclose(result, expected)
+    assert result.max() > 0.3
+
+
+def test_blazed_rulings_mirrored() -> None:
+    """
+    Negative angles mirror the groove, so mirroring the incident light and
+    the diffraction order as well gives the same efficiency.
+    """
+    orders = na.ScalarArray(np.arange(-3, 4), axes="m")
+    kwargs = dict(
+        spacing=_spacing_fine,
+        angle_blaze=3 * u.deg,
+        angle_antiblaze=12 * u.deg,
+    )
+    rulings = optika.rulings.BlazedRulings(
+        diffraction_order=orders,
+        **kwargs,
+    )
+    rulings_mirrored = optika.rulings.BlazedRulings(
+        spacing=kwargs["spacing"],
+        angle_blaze=-kwargs["angle_blaze"],
+        angle_antiblaze=-kwargs["angle_antiblaze"],
+        diffraction_order=-orders,
+    )
+    direction_mirrored = na.Cartesian3dVectorArray(
+        x=-_direction_oblique.x,
+        y=_direction_oblique.y,
+        z=_direction_oblique.z,
+    )
+    result = rulings_mirrored.efficiency(
+        rays=_rays(_wavelength_blazed, direction_mirrored),
+        normal=_normal,
+    )
+    expected = rulings.efficiency(
+        rays=_rays(_wavelength_blazed, _direction_oblique),
+        normal=_normal,
+    )
+    assert np.allclose(result, expected)
+    assert result.max() > 0.3
+
+
+def test_blazed_rulings_radians() -> None:
+    """
+    Angles given as plain numbers are in radians.
+    """
+    angle_blaze = 3 * u.deg
+    angle_antiblaze = 12 * u.deg
+    kwargs = dict(
+        spacing=_spacing_fine,
+        diffraction_order=na.ScalarArray(np.arange(-3, 4), axes="m"),
+    )
+    rulings = optika.rulings.BlazedRulings(
+        angle_blaze=angle_blaze.to_value(u.rad),
+        angle_antiblaze=angle_antiblaze.to_value(u.rad),
+        **kwargs,
+    )
+    rulings_degrees = optika.rulings.BlazedRulings(
+        angle_blaze=angle_blaze,
+        angle_antiblaze=angle_antiblaze,
+        **kwargs,
+    )
+    rays = _rays(_wavelength_blazed, _direction_oblique)
+    result = rulings.efficiency(rays, _normal)
+    expected = rulings_degrees.efficiency(rays, _normal)
+    assert np.allclose(result, expected)
+
+
+@pytest.mark.parametrize(
+    argnames="angle_blaze,angle_antiblaze",
+    argvalues=[
+        (0 * u.deg, 0 * u.deg),
+        (0 * u.deg, 12 * u.deg),
+        (3 * u.deg, 0 * u.deg),
+        (20 * u.deg, 150 * u.deg),
+        (100 * u.deg, 30 * u.deg),
+        (-5 * u.deg, 30 * u.deg),
+        (3 * u.deg, -12 * u.deg),
+        (90 * u.deg, 90 * u.deg),
+        (-90 * u.deg, -90 * u.deg),
+        (3 * u.deg, na.ScalarArray([12, -12] * u.deg, axes="antiblaze")),
+    ],
+)
+def test_blazed_rulings_invalid(
+    angle_blaze: u.Quantity,
+    angle_antiblaze: u.Quantity | na.AbstractScalar,
+) -> None:
+    """
+    Angles which do not describe a groove raise an error.
+    """
+    rulings = optika.rulings.BlazedRulings(
+        spacing=_spacing_fine,
+        angle_blaze=angle_blaze,
+        angle_antiblaze=angle_antiblaze,
+        diffraction_order=1,
+    )
+    with pytest.raises(ValueError, match="facet angles"):
+        rulings.efficiency(_rays(_wavelength_blazed), _normal)
+
+
 def test_measured_rulings_axis_wavelength() -> None:
     """Each channel is interpolated on its own samples, and keeps its axis."""
     a = _rulings_channel

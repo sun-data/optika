@@ -1254,8 +1254,18 @@ class BlazedRulings(
 
     The angles are measured from the surface at each point, so the facets
     follow the curvature of the surface, and the depth of the grooves follows
-    the local spacing of the rulings, so the facets keep their angles where
-    the spacing varies.
+    the local period of the rulings along the surface, so the facets keep
+    their angles where the spacing varies.
+
+    The blaze facets face the direction of the ruling vector,
+    the direction in which :meth:`AbstractRulingSpacing.count` increases,
+    so that they reflect light toward that direction, which is the direction
+    of the negative diffraction orders.
+    So, like :class:`~optika.rulings.SawtoothRulings` with a positive depth,
+    a shallow blaze facet blazes the negative orders.
+    Negative angles mirror the groove, so that the blaze facets face away
+    from the ruling vector and blaze the positive orders,
+    like :class:`~optika.rulings.SawtoothRulings` with a negative depth.
 
     Examples
     --------
@@ -1325,13 +1335,18 @@ class BlazedRulings(
     angle_blaze: u.Quantity | na.AbstractScalar = MISSING
     """
     The angle between the surface and the blaze facet of each groove,
-    between 0 and 90 degrees.
+    greater than 0 and at most 90 degrees, or negative to mirror the groove.
+    Plain numbers are in radians.
     """
 
     angle_antiblaze: u.Quantity | na.AbstractScalar = MISSING
     """
     The angle between the surface and the antiblaze facet of each groove,
-    between 0 and 90 degrees, where 90 degrees is a vertical facet.
+    greater than 0 and at most 90 degrees, where 90 degrees is a vertical
+    facet, or negative to mirror the groove, with the same sign as
+    :attr:`angle_blaze`.
+    The two facets cannot both be vertical.
+    Plain numbers are in radians.
     """
 
     diffraction_order: int | na.AbstractScalar = MISSING
@@ -1345,6 +1360,38 @@ class BlazedRulings(
             optika.shape(self.angle_antiblaze),
             optika.shape(self.diffraction_order),
         )
+
+    def _angles(self) -> tuple[na.AbstractScalar, na.AbstractScalar]:
+        """
+        :attr:`angle_blaze` and :attr:`angle_antiblaze` in radians, after
+        checking that they describe a groove.
+        """
+        angle_blaze = na.as_named_array(self.angle_blaze)
+        angle_blaze = angle_blaze.to(u.rad, u.dimensionless_angles())
+
+        angle_antiblaze = na.as_named_array(self.angle_antiblaze)
+        angle_antiblaze = angle_antiblaze.to(u.rad, u.dimensionless_angles())
+
+        angle_right = 90 * u.deg
+        magnitude_blaze = np.abs(angle_blaze)
+        magnitude_antiblaze = np.abs(angle_antiblaze)
+
+        valid = (magnitude_blaze > 0 * u.deg) & (magnitude_blaze <= angle_right)
+        valid = valid & (magnitude_antiblaze > 0 * u.deg)
+        valid = valid & (magnitude_antiblaze <= angle_right)
+        valid = valid & (np.sign(angle_blaze) == np.sign(angle_antiblaze))
+        valid = valid & (magnitude_blaze + magnitude_antiblaze < 2 * angle_right)
+
+        if not np.all(valid):
+            raise ValueError(
+                "the facet angles must both be greater than 0 and at most 90 "
+                "degrees, or both less than 0 and at least -90 degrees, "
+                "and cannot both be vertical, got "
+                f"angle_blaze={self.angle_blaze} and "
+                f"angle_antiblaze={self.angle_antiblaze}"
+            )
+
+        return angle_blaze, angle_antiblaze
 
     def efficiency(
         self,
@@ -1372,7 +1419,8 @@ class BlazedRulings(
         Notes
         -----
 
-        A groove of period :math:`d` whose blaze facet rises at angle
+        A groove whose period along the surface is :math:`d`,
+        whose blaze facet rises at angle
         :math:`\theta_\text{b}` and whose antiblaze facet falls at angle
         :math:`\theta_\text{a}` is
 
@@ -1429,20 +1477,26 @@ class BlazedRulings(
         :class:`~optika.rulings.SawtoothRulings`, which blazes the negative
         orders, and facets of the same angle, :math:`f = 1 / 2`, give the
         efficiency of :class:`~optika.rulings.TriangularRulings`.
+        Negative angles make :math:`H` negative, which mirrors the
+        efficiency of order :math:`i` into order :math:`-i`.
         """
 
         spacing = self.spacing_(
             position=rays.position,
             normal=normal,
-        ).length
+        )
 
-        angle_blaze = self.angle_blaze
-        angle_antiblaze = self.angle_antiblaze
+        # The period of the grooves along the surface, which is longer than
+        # the distance between the planes of the rulings where those planes
+        # are not perpendicular to the surface.
+        spacing_tangential = spacing - (spacing @ normal) * normal
+        period = np.square(spacing.length) / spacing_tangential.length
+
+        angle_blaze, angle_antiblaze = self._angles()
 
         sin_sum = np.sin(angle_blaze + angle_antiblaze)
-        depth = spacing * np.sin(angle_blaze) * np.sin(angle_antiblaze) / sin_sum
+        depth = period * np.sin(angle_blaze) * np.sin(angle_antiblaze) / sin_sum
         ratio = np.sin(angle_antiblaze) * np.cos(angle_blaze) / sin_sum
-        ratio = ratio.to(u.dimensionless_unscaled)
 
         i = self.diffraction_order
 
