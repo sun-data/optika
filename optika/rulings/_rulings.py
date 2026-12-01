@@ -335,9 +335,10 @@ class AbstractRulings(
         :func:`incident_effective` counts the diffraction orders from.
         Light arriving from the back of the surface sees the profile upside
         down, which the orders being counted from its side account for.
-        :math:`\gamma` is positive for a mirror and negative for
-        transmission into a medium for which
-        :math:`n_2 \cos \beta > n_1 \cos \alpha`.
+        :math:`\gamma` has the sign of :math:`h_1` for a mirror, and the
+        opposite sign for transmission into a medium for which
+        :math:`n_2 \cos \beta > n_1 \cos \alpha`, as for the orders near the
+        normal of light entering a denser medium.
         Its sign does not matter for a symmetric profile, but for an
         asymmetric one it decides which orders are blazed, since a facet
         that reflects light one way refracts the light entering a denser
@@ -357,8 +358,9 @@ class AbstractRulings(
         :math:`\gamma = \pi h_1 (n_1 \cos \alpha - n_2 \cos \beta) / 2 \lambda`,
         as defined in the notes of :meth:`efficiency`.
 
-        Positive for a mirror, and negative for transmission into a medium
-        for which :math:`n_2 \cos \beta > n_1 \cos \alpha`.
+        Has the sign of :math:`h_1` for a mirror, and the opposite sign for
+        transmission into a medium for which
+        :math:`n_2 \cos \beta > n_1 \cos \alpha`.
         :obj:`numpy.nan` for orders which are evanescent.
 
         Parameters
@@ -728,7 +730,7 @@ class SinusoidalRulings(
 
         where :math:`\eta_i` is the groove efficiency for diffraction order
         :math:`i`, :math:`J_i(x)` is a Bessel function of the first kind,
-        :math:`\gamma = \pi h_1 |n_1 \cos \alpha - n_2 \cos \beta| / 2 \lambda`
+        :math:`\gamma = \pi h_1 (n_1 \cos \alpha - n_2 \cos \beta) / 2 \lambda`
         is the normalized amplitude of the phase modulation, in which
         :math:`h_1` is the amplitude of the fundamental Fourier component
         of the groove profile, :math:`\lambda` is the free-space
@@ -737,6 +739,8 @@ class SinusoidalRulings(
         and :math:`\beta` are the angles of incidence and diffraction.
         See the notes of :meth:`AbstractRulings.efficiency` for where this
         factor comes from.
+        The profile is symmetric, so the efficiency depends only on the
+        magnitude of :math:`\gamma`, not on its sign.
         """
 
         d = self.depth
@@ -887,7 +891,7 @@ class SquareRulings(
             \end{cases}
 
         where :math:`\eta_i` is the groove efficiency for diffraction order
-        :math:`i`, :math:`\gamma = \pi h_1 |n_1 \cos \alpha - n_2 \cos \beta| / 2 \lambda`
+        :math:`i`, :math:`\gamma = \pi h_1 (n_1 \cos \alpha - n_2 \cos \beta) / 2 \lambda`
         is the normalized amplitude of the phase modulation, in which
         :math:`h_1` is the amplitude of the fundamental Fourier component
         of the groove profile, :math:`\lambda` is the free-space
@@ -896,6 +900,8 @@ class SquareRulings(
         and :math:`\beta` are the angles of incidence and diffraction.
         See the notes of :meth:`AbstractRulings.efficiency` for where this
         factor comes from.
+        The profile is symmetric, so the efficiency depends only on the
+        magnitude of :math:`\gamma`, not on its sign.
         """
 
         amplitude = np.pi / 4
@@ -1064,8 +1070,9 @@ class SawtoothRulings(
 
         The efficiency peaks at :math:`i = -\gamma`, so a positive depth
         blazes the negative orders of a mirror, where :math:`\gamma > 0`,
-        and the positive orders of transmission into a denser medium,
-        where :math:`\gamma < 0`.
+        and the positive orders of transmission into a medium for which
+        :math:`n_2 \cos \beta > n_1 \cos \alpha`, where :math:`\gamma < 0`,
+        as for the orders near the normal of light entering a denser medium.
         A negative depth mirrors the profile and the orders it blazes.
         """
 
@@ -1220,7 +1227,7 @@ class TriangularRulings(
             \end{cases}
 
         where :math:`\eta_i` is the groove efficiency for diffraction order
-        :math:`i`, :math:`\gamma = \pi h_1 |n_1 \cos \alpha - n_2 \cos \beta| / 2 \lambda`
+        :math:`i`, :math:`\gamma = \pi h_1 (n_1 \cos \alpha - n_2 \cos \beta) / 2 \lambda`
         is the normalized amplitude of the phase modulation, in which
         :math:`h_1` is the amplitude of the fundamental Fourier component
         of the groove profile, :math:`\lambda` is the free-space
@@ -1229,6 +1236,8 @@ class TriangularRulings(
         and :math:`\beta` are the angles of incidence and diffraction.
         See the notes of :meth:`AbstractRulings.efficiency` for where this
         factor comes from.
+        The profile is symmetric, so the efficiency depends only on the
+        magnitude of :math:`\gamma`, not on its sign.
         """
 
         amplitude = np.square(np.pi) / 8
@@ -1293,8 +1302,8 @@ class BlazedRulings(
     of the negative diffraction orders.
     So, like :class:`~optika.rulings.SawtoothRulings` with a positive depth,
     a shallow blaze facet blazes the negative orders of a mirror,
-    and the positive orders of light entering a denser medium,
-    which the facet refracts the other way.
+    and, near the normal, the positive orders of light entering a denser
+    medium, which the facet refracts the other way.
     Negative angles mirror the groove, so that the blaze facets face away
     from the ruling vector and blaze the opposite orders,
     like :class:`~optika.rulings.SawtoothRulings` with a negative depth.
@@ -1493,8 +1502,9 @@ class BlazedRulings(
         is the difference in phase across the depth of the profile, in
         waves, the same :math:`\gamma` as that of
         :class:`~optika.rulings.SawtoothRulings`,
-        positive for a mirror and negative for transmission into a denser
-        medium.
+        with the sign of :math:`H` for a mirror and the opposite sign for
+        transmission into a medium for which
+        :math:`n_2 \cos \beta > n_1 \cos \alpha`.
         The phase is linear in :math:`u` on each facet, so each facet adds
         a sinc function, and
 
@@ -1535,7 +1545,7 @@ class BlazedRulings(
 
         i = self.diffraction_order
 
-        # The normalized amplitude is pi h |n1 cos(alpha) - n2 cos(beta)| / 2
+        # The normalized amplitude is pi h (n1 cos(alpha) - n2 cos(beta)) / 2
         # lambda for the height h it is given, so giving it 2 / pi times the
         # depth makes it the difference in phase across the depth, in waves.
         gamma = self._gamma(
@@ -1695,7 +1705,7 @@ class RectangularRulings(
 
         where :math:`\eta_i` is the groove efficiency for diffraction order :math:`i`,
         :math:`a` :math:`(0 < a < 2 \pi)` is the duty cycle of the rectangular wave,
-        :math:`\gamma = \pi h_1 |n_1 \cos \alpha - n_2 \cos \beta| / 2 \lambda`
+        :math:`\gamma = \pi h_1 (n_1 \cos \alpha - n_2 \cos \beta) / 2 \lambda`
         is the normalized amplitude of the phase modulation, in which
         :math:`h_1` is the amplitude of the fundamental Fourier component
         of the groove profile, :math:`\lambda` is the free-space
@@ -1704,6 +1714,8 @@ class RectangularRulings(
         and :math:`\beta` are the angles of incidence and diffraction.
         See the notes of :meth:`AbstractRulings.efficiency` for where this
         factor comes from.
+        The profile is symmetric, so the efficiency depends only on the
+        magnitude of :math:`\gamma`, not on its sign.
         """
 
         a = 2 * np.pi * self.ratio_duty

@@ -559,7 +559,7 @@ def test_efficiency_back(
     rulings: optika.rulings.AbstractRulings,
     is_mirror: bool,
     index_refraction_new: None | float,
-):
+) -> None:
     """
     Light arriving from the back of the surface sees the profile upside
     down, and its diffraction orders are counted from its own side, so its
@@ -612,7 +612,7 @@ def test_efficiency_facet(
     angle_incidence: u.Quantity,
     is_mirror: bool,
     index_refraction_new: float,
-):
+) -> None:
     """
     Sawtooth rulings, and blazed rulings with an antiblaze facet, blaze the
     order closest to the direction in which their blaze facet reflects or
@@ -623,7 +623,7 @@ def test_efficiency_facet(
     spacing = 20 * u.um
     angle = 3 * u.deg
     wavelength = 500 * u.nm
-    orders = na.ScalarArray(np.arange(-40, 41), axes="m")
+    orders = na.arange(-40, 41, axis="m")
     if angle_antiblaze is None:
         rulings = optika.rulings.SawtoothRulings(
             spacing=spacing,
