@@ -18,6 +18,7 @@ from ._rulings import (
     SquareRulings,
     SawtoothRulings,
     TriangularRulings,
+    BlazedRulings,
     RectangularRulings,
 )
 
@@ -34,5 +35,6 @@ __all__ = [
     "SquareRulings",
     "SawtoothRulings",
     "TriangularRulings",
+    "BlazedRulings",
     "RectangularRulings",
 ]
