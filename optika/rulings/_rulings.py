@@ -17,6 +17,7 @@ __all__ = [
     "SquareRulings",
     "SawtoothRulings",
     "TriangularRulings",
+    "BlazedRulings",
     "RectangularRulings",
 ]
 
@@ -1230,6 +1231,239 @@ class TriangularRulings(
 
         # zero depth in the zeroth order, where the limit is one
         result = np.where(denominator == 0, 1, result)
+
+        # orders which are evanescent carry no light
+        result = np.where(np.isfinite(gamma), result, 0)
+
+        return result
+
+
+@dataclasses.dataclass(eq=False, repr=False)
+class BlazedRulings(
+    AbstractRulings,
+):
+    r"""
+    A blazed ruling profile, a triangle wave with two facets of any angles.
+
+    Each groove has a blaze facet, which rises from the bottom of the groove
+    to its top at :attr:`angle_blaze` from the surface, and an antiblaze
+    facet, which falls back to the bottom at :attr:`angle_antiblaze`.
+    A vertical antiblaze facet makes the profile of
+    :class:`~optika.rulings.SawtoothRulings`, and facets of the same angle
+    make the profile of :class:`~optika.rulings.TriangularRulings`.
+
+    The angles are measured from the surface at each point, so the facets
+    follow the curvature of the surface, and the depth of the grooves follows
+    the local spacing of the rulings, so the facets keep their angles where
+    the spacing varies.
+
+    Examples
+    --------
+
+    Compute the 1st-order groove efficiency of blazed rulings with a groove
+    density of 2500 grooves/mm and a blaze angle of 3 degrees, for antiblaze
+    facets from vertical to as steep as the blaze facet.
+
+    .. jupyter-execute::
+
+        import numpy as np
+        import matplotlib.pyplot as plt
+        import astropy.units as u
+        import named_arrays as na
+        import optika
+
+        # Define the groove density
+        density = 2500 / u.mm
+
+        # Define the angle of the blaze facets
+        angle_blaze = 3 * u.deg
+
+        # Define the angles of the antiblaze facets
+        angle_antiblaze = na.ScalarArray([90, 12, 6, 3] * u.deg, axes="antiblaze")
+
+        # Define ruling model
+        rulings = optika.rulings.BlazedRulings(
+            spacing=1 / density,
+            angle_blaze=angle_blaze,
+            angle_antiblaze=angle_antiblaze,
+            diffraction_order=-1,
+        )
+
+        # Define the wavelengths at which to sample the groove efficiency
+        wavelength = na.geomspace(100, 1000, axis="wavelength", num=1001) * u.AA
+
+        # Define the light rays incident on the grooves
+        rays = optika.rays.RayVectorArray(
+            wavelength=wavelength,
+            direction=na.Cartesian3dVectorArray(0, 0, 1),
+        )
+
+        # Compute the efficiency of the grooves for the given wavelength
+        efficiency = rulings.efficiency(
+            rays=rays,
+            normal=na.Cartesian3dVectorArray(0, 0, -1),
+        )
+
+        # Plot the groove efficiency as a function of wavelength
+        fig, ax = plt.subplots()
+        angle_str = angle_antiblaze.value.astype(str).astype(object)
+        na.plt.plot(
+            wavelength,
+            efficiency,
+            ax=ax,
+            axis="wavelength",
+            label="antiblaze " + angle_str + f"{angle_antiblaze.unit:latex_inline}",
+        );
+        ax.set_xlabel(f"wavelength ({wavelength.unit:latex_inline})");
+        ax.set_ylabel(f"efficiency");
+        ax.legend();
+    """
+
+    spacing: u.Quantity | na.AbstractScalar | AbstractRulingSpacing = MISSING
+    """Spacing between adjacent rulings at the given position."""
+
+    angle_blaze: u.Quantity | na.AbstractScalar = MISSING
+    """
+    The angle between the surface and the blaze facet of each groove,
+    between 0 and 90 degrees.
+    """
+
+    angle_antiblaze: u.Quantity | na.AbstractScalar = MISSING
+    """
+    The angle between the surface and the antiblaze facet of each groove,
+    between 0 and 90 degrees, where 90 degrees is a vertical facet.
+    """
+
+    diffraction_order: int | na.AbstractScalar = MISSING
+    """The diffraction order to simulate."""
+
+    @property
+    def shape(self) -> dict[str, int]:
+        return na.broadcast_shapes(
+            optika.shape(self.spacing),
+            optika.shape(self.angle_blaze),
+            optika.shape(self.angle_antiblaze),
+            optika.shape(self.diffraction_order),
+        )
+
+    def efficiency(
+        self,
+        rays: optika.rays.RayVectorArray,
+        normal: na.AbstractCartesian3dVectorArray,
+        index_refraction_new: None | float | na.AbstractScalar = None,
+        is_mirror: bool | na.AbstractScalar = True,
+    ) -> float | na.AbstractScalar:
+        r"""
+        The fraction of light diffracted into a given order.
+
+        Parameters
+        ----------
+        rays
+            The light rays incident on the rulings
+        normal
+            The vector normal to the surface on which the rulings are placed.
+        index_refraction_new
+            The index of refraction of the medium the diffracted light
+            propagates in. If :obj:`None`, it is taken to be the same as
+            that of the incident light. Ignored if ``is_mirror`` is true.
+        is_mirror
+            Whether the rulings are on a reflective surface.
+
+        Notes
+        -----
+
+        A groove of period :math:`d` whose blaze facet rises at angle
+        :math:`\theta_\text{b}` and whose antiblaze facet falls at angle
+        :math:`\theta_\text{a}` is
+
+        .. math::
+
+            H = d \frac{\sin \theta_\text{b} \sin \theta_\text{a}}
+                {\sin (\theta_\text{b} + \theta_\text{a})}
+
+        deep, and its blaze facet covers a fraction
+
+        .. math::
+
+            f = \frac{\sin \theta_\text{a} \cos \theta_\text{b}}
+                {\sin (\theta_\text{b} + \theta_\text{a})}
+
+        of the period.
+        Writing :math:`0 \le u < 1` for the position across one period, as a
+        fraction of the period, the height of the profile is
+        :math:`h = H u / f` on the blaze facet, :math:`u < f`, and
+        :math:`h = H (1 - u) / (1 - f)` on the antiblaze facet.
+
+        Under the scalar (Kirchhoff) approximation of the notes of
+        :meth:`AbstractRulings.efficiency`, the efficiency of order
+        :math:`i` is
+
+        .. math::
+
+            \eta_i = \left| \int_0^1
+                \exp \left[ 2 \pi j \left( \gamma \frac{h}{H} + i u \right) \right]
+                du \right|^2,
+
+        where :math:`j` is the imaginary unit and
+
+        .. math::
+
+            \gamma = \frac{H |n_1 \cos \alpha - n_2 \cos \beta|}{\lambda}
+
+        is the difference in phase across the depth of the profile, in
+        waves, the same :math:`\gamma` as that of
+        :class:`~optika.rulings.SawtoothRulings`.
+        The phase is linear in :math:`u` on each facet, so each facet adds
+        a sinc function, and
+
+        .. math::
+
+            \eta_i = \left[
+                f \, \text{sinc}(\gamma + i f)
+                + (-1)^i (1 - f) \, \text{sinc}(\gamma - i (1 - f))
+            \right]^2,
+
+        where :math:`\text{sinc}(x) = \sin(\pi x) / (\pi x)`.
+        A vertical antiblaze facet, :math:`f = 1`, gives
+        :math:`\text{sinc}^2(\gamma + i)`, the efficiency of
+        :class:`~optika.rulings.SawtoothRulings`, which blazes the negative
+        orders, and facets of the same angle, :math:`f = 1 / 2`, give the
+        efficiency of :class:`~optika.rulings.TriangularRulings`.
+        """
+
+        spacing = self.spacing_(
+            position=rays.position,
+            normal=normal,
+        ).length
+
+        angle_blaze = self.angle_blaze
+        angle_antiblaze = self.angle_antiblaze
+
+        sin_sum = np.sin(angle_blaze + angle_antiblaze)
+        depth = spacing * np.sin(angle_blaze) * np.sin(angle_antiblaze) / sin_sum
+        ratio = np.sin(angle_antiblaze) * np.cos(angle_blaze) / sin_sum
+        ratio = ratio.to(u.dimensionless_unscaled)
+
+        i = self.diffraction_order
+
+        # The normalized amplitude is pi h |n1 cos(alpha) - n2 cos(beta)| / 2
+        # lambda for the height h it is given, so giving it 2 / pi times the
+        # depth makes it the difference in phase across the depth, in waves.
+        gamma = self._gamma(
+            depth=2 * depth / np.pi,
+            rays=rays,
+            normal=normal,
+            index_refraction_new=index_refraction_new,
+            is_mirror=is_mirror,
+        )
+
+        # the light from the antiblaze facet is half a wave out of phase
+        # with that from the blaze facet in the odd orders
+        sign = 1 - 2 * (i % 2)
+
+        result = ratio * _sinc(gamma + i * ratio)
+        result = result + sign * (1 - ratio) * _sinc(gamma - i * (1 - ratio))
+        result = np.square(result)
 
         # orders which are evanescent carry no light
         result = np.where(np.isfinite(gamma), result, 0)
