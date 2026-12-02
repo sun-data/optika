@@ -1,3 +1,4 @@
+import dataclasses
 import pytest
 import numpy as np
 import scipy.special
@@ -326,6 +327,13 @@ _orders = na.ScalarArray(np.arange(-100, 101), axes="m")
 _spacing_fine = 1 / (2200 / u.mm)
 _spacing_coarse = 100 * u.um
 
+_angle_incidence = na.ScalarArray([0, 10, 30] * u.deg, axes="angle")
+_direction_oblique = na.Cartesian3dVectorArray(
+    x=np.sin(_angle_incidence),
+    y=0,
+    z=np.cos(_angle_incidence),
+)
+
 
 def test_sinusoidal_rulings_efficiency_bessel():
     """
@@ -386,42 +394,46 @@ def test_sinusoidal_rulings_efficiency_glass():
     assert result < result_mirror
 
 
+# rulings whose efficiency follows from the shape of their relief profile
+_rulings_relief = [
+    optika.rulings.SinusoidalRulings(
+        spacing=_spacing_fine,
+        depth=42 * u.nm,
+        diffraction_order=1,
+    ),
+    optika.rulings.SquareRulings(
+        spacing=_spacing_fine,
+        depth=42 * u.nm,
+        diffraction_order=1,
+    ),
+    optika.rulings.SawtoothRulings(
+        spacing=_spacing_fine,
+        depth=42 * u.nm,
+        diffraction_order=1,
+    ),
+    optika.rulings.TriangularRulings(
+        spacing=_spacing_fine,
+        depth=42 * u.nm,
+        diffraction_order=1,
+    ),
+    optika.rulings.BlazedRulings(
+        spacing=_spacing_fine,
+        angle_blaze=3 * u.deg,
+        angle_antiblaze=12 * u.deg,
+        diffraction_order=1,
+    ),
+    optika.rulings.RectangularRulings(
+        spacing=_spacing_fine,
+        depth=42 * u.nm,
+        diffraction_order=1,
+        ratio_duty=0.3,
+    ),
+]
+
+
 @pytest.mark.parametrize(
     argnames="rulings",
-    argvalues=[
-        optika.rulings.SinusoidalRulings(
-            spacing=_spacing_fine,
-            depth=42 * u.nm,
-            diffraction_order=1,
-        ),
-        optika.rulings.SquareRulings(
-            spacing=_spacing_fine,
-            depth=42 * u.nm,
-            diffraction_order=1,
-        ),
-        optika.rulings.SawtoothRulings(
-            spacing=_spacing_fine,
-            depth=42 * u.nm,
-            diffraction_order=1,
-        ),
-        optika.rulings.TriangularRulings(
-            spacing=_spacing_fine,
-            depth=42 * u.nm,
-            diffraction_order=1,
-        ),
-        optika.rulings.BlazedRulings(
-            spacing=_spacing_fine,
-            angle_blaze=3 * u.deg,
-            angle_antiblaze=12 * u.deg,
-            diffraction_order=1,
-        ),
-        optika.rulings.RectangularRulings(
-            spacing=_spacing_fine,
-            depth=42 * u.nm,
-            diffraction_order=1,
-            ratio_duty=0.3,
-        ),
-    ],
+    argvalues=_rulings_relief,
 )
 def test_efficiency_reciprocal(rulings: optika.rulings.AbstractRulings):
     """
@@ -519,6 +531,151 @@ def test_sawtooth_rulings_efficiency_blazed():
     assert np.isclose(result.max("m"), 1)
 
 
+def _upside_down(
+    rulings: optika.rulings.AbstractRulings,
+) -> optika.rulings.AbstractRulings:
+    """The given rulings with their relief profile turned upside down."""
+    if isinstance(rulings, optika.rulings.BlazedRulings):
+        return dataclasses.replace(
+            rulings,
+            angle_blaze=-rulings.angle_blaze,
+            angle_antiblaze=-rulings.angle_antiblaze,
+        )
+    return dataclasses.replace(rulings, depth=-rulings.depth)
+
+
+@pytest.mark.parametrize(
+    argnames="rulings",
+    argvalues=_rulings_relief,
+)
+@pytest.mark.parametrize(
+    argnames="is_mirror,index_refraction_new",
+    argvalues=[
+        (True, None),
+        (False, 1.5),
+    ],
+)
+def test_efficiency_back(
+    rulings: optika.rulings.AbstractRulings,
+    is_mirror: bool,
+    index_refraction_new: None | float,
+) -> None:
+    """
+    Light arriving from the back of the surface sees the profile upside
+    down, and its diffraction orders are counted from its own side, so its
+    efficiency is that of light arriving from the front, reflected through
+    the surface, in the opposite order of the profile turned upside down.
+    """
+    direction = _direction_oblique
+    direction_back = na.Cartesian3dVectorArray(
+        x=direction.x,
+        y=direction.y,
+        z=-direction.z,
+    )
+    rulings_front = dataclasses.replace(
+        _upside_down(rulings),
+        diffraction_order=-rulings.diffraction_order,
+    )
+    kwargs = dict(
+        index_refraction_new=index_refraction_new,
+        is_mirror=is_mirror,
+    )
+    wavelength = 150 * u.nm
+    result = rulings.efficiency(_rays(wavelength, direction_back), _normal, **kwargs)
+    expected = rulings_front.efficiency(_rays(wavelength, direction), _normal, **kwargs)
+    assert np.allclose(result, expected)
+    assert np.all(expected > 0)
+
+
+@pytest.mark.parametrize(
+    argnames="angle_antiblaze",
+    argvalues=[None, 12 * u.deg],
+)
+@pytest.mark.parametrize(
+    argnames="side",
+    argvalues=[+1, -1],
+)
+@pytest.mark.parametrize(
+    argnames="angle_incidence",
+    argvalues=[0 * u.deg, 10 * u.deg],
+)
+@pytest.mark.parametrize(
+    argnames="is_mirror,index_refraction_new",
+    argvalues=[
+        (True, 1),
+        (False, 1.5),
+    ],
+)
+def test_efficiency_facet(
+    angle_antiblaze: None | u.Quantity,
+    side: int,
+    angle_incidence: u.Quantity,
+    is_mirror: bool,
+    index_refraction_new: float,
+) -> None:
+    """
+    Sawtooth rulings, and blazed rulings with an antiblaze facet, blaze the
+    order closest to the direction in which their blaze facet reflects or
+    refracts the light, from either side of the surface. A facet which
+    reflects light one way refracts the light entering a denser medium the
+    other way.
+    """
+    spacing = 20 * u.um
+    angle = 3 * u.deg
+    wavelength = 500 * u.nm
+    orders = na.arange(-40, 41, axis="m")
+    if angle_antiblaze is None:
+        rulings = optika.rulings.SawtoothRulings(
+            spacing=spacing,
+            depth=spacing * np.tan(angle),
+            diffraction_order=orders,
+        )
+        efficiency_min = 0.8
+    else:
+        rulings = optika.rulings.BlazedRulings(
+            spacing=spacing,
+            angle_blaze=angle,
+            angle_antiblaze=angle_antiblaze,
+            diffraction_order=orders,
+        )
+        efficiency_min = 0.5
+    direction = na.Cartesian3dVectorArray(
+        x=np.sin(angle_incidence),
+        y=0,
+        z=side * np.cos(angle_incidence),
+    )
+    rays = _rays(wavelength, direction)
+    result = rulings.efficiency(
+        rays=rays,
+        normal=_normal,
+        index_refraction_new=index_refraction_new,
+        is_mirror=is_mirror,
+    )
+
+    # The facet, which faces the ruling vector, turned toward the light.
+    facet = na.Cartesian3dVectorArray(np.sin(angle), 0, -np.cos(angle))
+    facet = -np.sign(direction @ facet) * facet
+    cos_incident = -(direction @ facet)
+    if is_mirror:
+        direction_facet = direction + 2 * cos_incident * facet
+        index_refraction_new = 1
+    else:
+        r = 1 / index_refraction_new
+        cos_refracted = np.sqrt(1 - np.square(r) * (1 - np.square(cos_incident)))
+        direction_facet = r * direction + (r * cos_incident - cos_refracted) * facet
+
+    # The order whose tangential wavevector is that of the light from the
+    # facet, counted from the side the light arrives on.
+    order_facet = index_refraction_new * direction_facet.x - direction.x
+    order_facet = order_facet * spacing / wavelength
+    order_facet = order_facet / np.sign(direction @ _normal)
+    order_facet = np.round(order_facet.to(u.dimensionless_unscaled))
+
+    result_facet = np.where(orders == order_facet, result, 0).sum("m")
+    assert result_facet == result.max()
+    assert result_facet > efficiency_min
+
+
 def test_triangular_rulings_efficiency_resonant():
     """
     A triangular profile a whole wave deep puts a quarter of the light
@@ -539,12 +696,6 @@ def test_triangular_rulings_efficiency_resonant():
 
 
 _wavelength_blazed = na.ScalarArray([50, 100, 150, 400] * u.nm, axes="w")
-_angle_incidence = na.ScalarArray([0, 10, 30] * u.deg, axes="angle")
-_direction_oblique = na.Cartesian3dVectorArray(
-    x=np.sin(_angle_incidence),
-    y=0,
-    z=np.cos(_angle_incidence),
-)
 
 
 def test_blazed_rulings_sawtooth() -> None:
