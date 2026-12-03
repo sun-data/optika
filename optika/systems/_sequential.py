@@ -4,7 +4,7 @@ import collections.abc
 import dataclasses
 import functools
 import itertools
-from ezdxf.addons.r12writer import R12FastStreamWriter
+import ezdxf.layouts
 import astropy.units as u
 import astropy.visualization
 import numpy as np
@@ -6378,7 +6378,7 @@ class AbstractSequentialSystem(
 
     def _write_to_dxf(
         self,
-        dxf: R12FastStreamWriter,
+        dxf: ezdxf.layouts.Modelspace,
         unit: u.Unit,
         transformation: None | na.transformations.AbstractTransformation = None,
         **kwargs,
@@ -6389,11 +6389,22 @@ class AbstractSequentialSystem(
         # surface's own placement.
         surfaces = self.surfaces_all
 
-        for surface in surfaces:
+        # Each surface gets its own layers, so two surfaces with the same
+        # name, or none, are told apart by their position in the system.
+        names = [
+            surface.name if isinstance(surface.name, str) else "surface"
+            for surface in surfaces
+        ]
+        for i, surface in enumerate(surfaces):
+            layer = names[i]
+            if names.count(layer) > 1:
+                layer = f"{layer}_{i}"
             surface._write_to_dxf(
                 dxf=dxf,
                 unit=unit,
                 transformation=transformation,
+                layer=layer,
+                **kwargs,
             )
 
         rays = self.raytrace().outputs
@@ -6403,6 +6414,7 @@ class AbstractSequentialSystem(
             unit=unit,
             transformation=transformation,
             axis=self.axis_surface,
+            **kwargs,
         )
 
 

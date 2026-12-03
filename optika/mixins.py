@@ -9,9 +9,11 @@ import numpy as np
 import numpy.typing as npt
 import matplotlib.axes
 import astropy.units as u
+from astropy.units import imperial
 import named_arrays as na
-import ezdxf.addons
-from ezdxf.addons.r12writer import R12FastStreamWriter
+import re
+import ezdxf
+import ezdxf.layouts
 
 __all__ = [
     "Shaped",
@@ -315,6 +317,116 @@ class Rollable(
         )
 
 
+_DXF_UNITS = {
+    imperial.inch: 1,
+    imperial.ft: 2,
+    imperial.mi: 3,
+    u.mm: 4,
+    u.cm: 5,
+    u.m: 6,
+    u.km: 7,
+    imperial.yd: 10,
+    u.nm: 12,
+    u.um: 13,
+    u.dm: 14,
+}
+"""The codes of the ``$INSUNITS`` header variable for each length unit."""
+
+
+def _dxf_units(unit: u.UnitBase) -> int:
+    """
+    The ``$INSUNITS`` code of a length unit, so that a CAD program reading the
+    file knows its scale instead of asking for it, or 0, meaning unitless, if
+    DXF has no code for the unit.
+    """
+    for key, code in _DXF_UNITS.items():
+        if unit == key:
+            return code
+    return 0
+
+
+def _dxf_layer(
+    dxf: ezdxf.layouts.Modelspace,
+    name: str,
+    color: int = 7,
+) -> str:
+    """
+    Add a layer to a DXF file if it is not there already, and return its name.
+
+    Characters a DXF layer name cannot hold are replaced with underscores.
+
+    Parameters
+    ----------
+    dxf
+        The model space of the DXF file.
+    name
+        The name of the layer.
+    color
+        The AutoCAD color index of the layer, used if it is new.
+    """
+    name = re.sub(r'[<>/\\":;?*|=`,]', "_", name)
+    layers = dxf.doc.layers
+    if not layers.has_entry(name):
+        layers.add(name, color=color)
+    return name
+
+
+def _dxf_polylines(
+    dxf: ezdxf.layouts.Modelspace,
+    points: na.AbstractCartesian3dVectorArray,
+    axis: str,
+    unit: u.UnitBase,
+    layer: str,
+    close: bool = False,
+) -> None:
+    """
+    Draw a 3D polyline along `axis` for every other index of `points`.
+
+    Parameters
+    ----------
+    dxf
+        The model space of the DXF file.
+    points
+        The vertices of the polylines.
+    axis
+        The logical axis along which the vertices of each polyline lie.
+    unit
+        The length unit of the file.
+    layer
+        The layer on which to draw the polylines.
+    close
+        Whether each polyline is a closed loop.
+        If the last vertex repeats the first, as the wire of an aperture
+        does, it is dropped, so that the loop is closed by the polyline
+        itself rather than by two coincident vertices.
+    """
+    points = points.broadcasted
+    x = na.as_named_array(points.x)
+    y = na.as_named_array(points.y)
+    z = na.as_named_array(points.z)
+
+    for index in x.ndindex(axis_ignored=axis):
+        vertices = np.stack(
+            arrays=[
+                x[index].ndarray,
+                y[index].ndarray,
+                z[index].ndarray,
+            ],
+            axis=~0,
+        )
+        vertices = vertices.to_value(unit)
+
+        if close and len(vertices) > 2:
+            if np.allclose(vertices[0], vertices[~0]):
+                vertices = vertices[:~0]
+
+        dxf.add_polyline3d(
+            points=vertices,
+            close=close,
+            dxfattribs=dict(layer=layer),
+        )
+
+
 @dataclasses.dataclass(eq=False, repr=False)
 class DxfWritable(abc.ABC):
 
@@ -323,12 +435,21 @@ class DxfWritable(abc.ABC):
         file: pathlib.Path,
         unit: u.Unit,
         transformation: None | na.transformations.AbstractTransformation = None,
+        length_axes: u.Quantity = 10 * u.mm,
     ):
         """
         Write a drawing of this object to a DXF file.
 
         A DXF file cannot represent uncertainty, so if this object has any
         uncertain parameters, the drawing is of its nominal value.
+
+        The file's header records `unit`, so a CAD program can place the
+        drawing at its true size without being told the units.
+        Each surface is drawn on its own layers, named after the surface:
+        its clear aperture on ``<name>_clear``, its mechanical aperture on
+        ``<name>_mechanical``, the back of its substrate on
+        ``<name>_substrate``, and the vertex of its sag, with the sag's axes,
+        on ``<name>_vertex``. Rays are drawn on ``rays``.
 
         Parameters
         ----------
@@ -339,23 +460,29 @@ class DxfWritable(abc.ABC):
         transformation
             An additional transformation to apply to the coordinate system
             before writing to the DXF file.
+        length_axes
+            The length of the axes drawn at the vertex of each surface.
         """
         # The nominal value is taken before anything is computed, rather than
         # from the results, so that quantities like the rays of a system are
         # only ever computed for the nominal value.
         nominal = na.nominal(self)
 
-        with ezdxf.addons.r12writer(file) as dxf:
-            nominal._write_to_dxf(
-                dxf=dxf,
-                unit=unit,
-                transformation=na.nominal(transformation),
-            )
+        doc = ezdxf.new(dxfversion="R2010", units=_dxf_units(unit))
+
+        nominal._write_to_dxf(
+            dxf=doc.modelspace(),
+            unit=unit,
+            transformation=na.nominal(transformation),
+            length_axes=length_axes,
+        )
+
+        doc.saveas(file)
 
     @abc.abstractmethod
     def _write_to_dxf(
         self,
-        dxf: R12FastStreamWriter,
+        dxf: ezdxf.layouts.Modelspace,
         unit: u.Unit,
         transformation: None | na.transformations.AbstractTransformation = None,
         **kwargs,
@@ -366,7 +493,7 @@ class DxfWritable(abc.ABC):
         Parameters
         ----------
         dxf
-            The stream representing the open DXF file.
+            The model space of the open DXF file.
         unit
             The length units to use for this file.
         transformation

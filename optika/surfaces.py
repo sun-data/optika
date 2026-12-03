@@ -13,7 +13,7 @@ import matplotlib.axes
 from astropy import units as u
 import named_arrays as na
 import optika
-from ezdxf.addons.r12writer import R12FastStreamWriter
+import ezdxf.layouts
 
 __all__ = [
     "AbstractSurface",
@@ -472,9 +472,11 @@ class AbstractSurface(
 
     def _write_to_dxf(
         self,
-        dxf: R12FastStreamWriter,
+        dxf: ezdxf.layouts.Modelspace,
         unit: u.Unit,
         transformation: None | na.transformations.AbstractTransformation = None,
+        layer: None | str = None,
+        length_axes: u.Quantity = 10 * u.mm,
         **kwargs,
     ) -> None:
 
@@ -490,21 +492,226 @@ class AbstractSurface(
             transformation=transformation,
         )
 
-        if self.aperture is not None:
-            self.aperture._write_to_dxf(
+        if layer is None:
+            layer = self.name if isinstance(self.name, str) else "surface"
+
+        aperture = self.aperture
+        aperture_mechanical = self.aperture_mechanical
+        sag = self.sag
+
+        if aperture is not None:
+            aperture._write_to_dxf(
                 dxf=dxf,
                 unit=unit,
                 transformation=transformation,
-                sag=self.sag,
+                sag=sag,
+                layer=optika.mixins._dxf_layer(dxf, f"{layer}_clear", color=3),
             )
 
-        if self.aperture_mechanical is not None:
-            self.aperture_mechanical._write_to_dxf(
+        if aperture_mechanical is not None:
+            aperture_mechanical._write_to_dxf(
                 dxf=dxf,
                 unit=unit,
                 transformation=transformation,
-                sag=self.sag,
+                sag=sag,
+                layer=optika.mixins._dxf_layer(dxf, f"{layer}_mechanical", color=7),
             )
+
+        substrate = getattr(self.material, "substrate", None)
+        if substrate is not None:
+            self._write_substrate_to_dxf(
+                dxf=dxf,
+                unit=unit,
+                transformation=transformation,
+                thickness=substrate.thickness,
+                aperture=(
+                    aperture_mechanical if aperture_mechanical is not None else aperture
+                ),
+                layer=optika.mixins._dxf_layer(dxf, f"{layer}_substrate", color=8),
+            )
+
+        self._write_vertex_to_dxf(
+            dxf=dxf,
+            unit=unit,
+            transformation=transformation,
+            length=length_axes,
+            layer=optika.mixins._dxf_layer(dxf, f"{layer}_vertex", color=6),
+        )
+
+    def _write_substrate_to_dxf(
+        self,
+        dxf: ezdxf.layouts.Modelspace,
+        unit: u.Unit,
+        transformation: None | na.transformations.AbstractTransformation,
+        thickness: u.Quantity | na.AbstractScalar,
+        aperture: None | optika.apertures.AbstractAperture,
+        layer: str,
+    ) -> None:
+        """
+        Draw the back of the substrate holding this surface.
+
+        The back is flat, perpendicular to the axis of the sag and `thickness`
+        behind its vertex, which is how a drawing gives the center thickness
+        of an optic. It is outlined by the aperture moved straight back from
+        the surface, and joined to the surface by a line at each vertex of the
+        aperture, so that the edge of the substrate can be extruded between
+        the two faces in a CAD program.
+
+        Parameters
+        ----------
+        dxf
+            The model space of the DXF file.
+        unit
+            The length unit of the file.
+        transformation
+            The transformation from the coordinates of this surface to those
+            of the file.
+        thickness
+            The thickness of the substrate at the vertex of the sag.
+        aperture
+            The outline of the substrate.
+        layer
+            The layer on which to draw the substrate.
+        """
+        if aperture is None:
+            return
+
+        sag = self.sag
+
+        # The substrate lies on the far side from the face the light meets,
+        # as in `_plot_substrate`.
+        # The normal is given in the coordinates of the sag, which is where
+        # the depth of the back is measured.
+        transformation_sag = sag.transformation
+        vertex = na.Cartesian3dVectorArray() * u.mm
+        if transformation_sag is not None:
+            vertex = transformation_sag(vertex)
+        normal = sag.normal(vertex)
+        depth = -np.sign(normal.z) * thickness
+
+        def behind(
+            front: na.AbstractCartesian3dVectorArray,
+        ) -> na.AbstractCartesian3dVectorArray:
+            # the points on the back face behind the given points on the
+            # surface, along the axis of the sag
+            if transformation_sag is not None:
+                front = transformation_sag.inverse(front)
+            result = front.replace(z=na.broadcast_to(depth, na.shape(front.z)))
+            if transformation_sag is not None:
+                result = transformation_sag(result)
+            return result
+
+        def place(
+            a: na.AbstractCartesian3dVectorArray,
+        ) -> na.AbstractCartesian3dVectorArray:
+            if transformation is not None:
+                a = transformation(a)
+            return a
+
+        wire = aperture.wire()
+        if not na.unit_normalized(wire).is_equivalent(unit):
+            return
+        wire = optika.apertures._apertures._lift(sag, wire)
+
+        optika.mixins._dxf_polylines(
+            dxf=dxf,
+            points=place(behind(wire)),
+            axis="wire",
+            unit=unit,
+            layer=layer,
+            close=True,
+        )
+
+        vertices = getattr(aperture, "vertices", None)
+        if vertices is None:
+            return
+        if aperture.transformation is not None:
+            vertices = aperture.transformation(vertices)
+
+        front = optika.apertures._apertures._lift(sag, vertices)
+        edges = np.stack([front, behind(front)], axis="_edge")
+
+        optika.mixins._dxf_polylines(
+            dxf=dxf,
+            points=place(edges),
+            axis="_edge",
+            unit=unit,
+            layer=layer,
+        )
+
+    def _write_vertex_to_dxf(
+        self,
+        dxf: ezdxf.layouts.Modelspace,
+        unit: u.Unit,
+        transformation: None | na.transformations.AbstractTransformation,
+        length: u.Quantity,
+        layer: str,
+    ) -> None:
+        """
+        Draw the vertex of the sag of this surface and the axes of its
+        coordinate system.
+
+        The vertex is drawn as a point, and the :math:`x`, :math:`y`, and
+        :math:`z` axes of the sag as lines from it, colored red, green, and
+        blue, so that a part can be placed and clocked against the surface in
+        a CAD program.
+
+        Parameters
+        ----------
+        dxf
+            The model space of the DXF file.
+        unit
+            The length unit of the file.
+        transformation
+            The transformation from the coordinates of this surface to those
+            of the file.
+        length
+            The length of each axis.
+        layer
+            The layer on which to draw the vertex.
+        """
+        axes = dict(
+            x=(na.Cartesian3dVectorArray(length, 0 * length, 0 * length), 1),
+            y=(na.Cartesian3dVectorArray(0 * length, length, 0 * length), 3),
+            z=(na.Cartesian3dVectorArray(0 * length, 0 * length, length), 5),
+        )
+
+        def place(
+            a: na.AbstractCartesian3dVectorArray,
+        ) -> na.AbstractCartesian3dVectorArray:
+            if self.sag.transformation is not None:
+                a = self.sag.transformation(a)
+            if transformation is not None:
+                a = transformation(a)
+            return a
+
+        origin = na.Cartesian3dVectorArray() * length.unit
+        tips = {component: place(axis) for component, (axis, _) in axes.items()}
+        origin = place(origin)
+
+        shape = na.broadcast_shapes(
+            origin.shape,
+            *[tip.shape for tip in tips.values()],
+        )
+        origin = origin.broadcast_to(shape)
+        tips = {component: tip.broadcast_to(shape) for component, tip in tips.items()}
+
+        def point(a: na.AbstractCartesian3dVectorArray, index: dict) -> tuple:
+            a = a[index]
+            return tuple(
+                float(na.as_named_array(c).ndarray.to_value(unit))
+                for c in (a.x, a.y, a.z)
+            )
+
+        for index in na.ndindex(shape):
+            o = point(origin, index)
+            dxf.add_point(o, dxfattribs=dict(layer=layer))
+            for component, (_, color) in axes.items():
+                dxf.add_line(
+                    start=o,
+                    end=point(tips[component], index),
+                    dxfattribs=dict(layer=layer, color=color),
+                )
 
 
 @dataclasses.dataclass(eq=False, repr=False)

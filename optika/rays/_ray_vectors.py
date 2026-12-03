@@ -6,7 +6,7 @@ import dataclasses
 import numpy as np
 import astropy.units as u
 import named_arrays as na
-from ezdxf.addons.r12writer import R12FastStreamWriter
+import ezdxf.layouts
 from .. import mixins
 
 __all__ = [
@@ -222,10 +222,11 @@ class AbstractRayVectorArray(
 
     def _write_to_dxf(
         self,
-        dxf: R12FastStreamWriter,
+        dxf: ezdxf.layouts.Modelspace,
         unit: u.Unit,
         transformation: None | na.transformations.AbstractTransformation = None,
         axis: None | str = None,
+        layer: str = "rays",
         **kwargs,
     ) -> None:
 
@@ -237,6 +238,8 @@ class AbstractRayVectorArray(
             unit=unit,
             transformation=transformation,
         )
+
+        layer = mixins._dxf_layer(dxf, layer, color=1)
 
         mask = self.unvignetted[{axis: ~0}]
 
@@ -266,8 +269,9 @@ class AbstractRayVectorArray(
 
             vertices = vertices.to_value(unit)
 
-            dxf.add_polyline(
-                vertices=vertices,
+            dxf.add_polyline3d(
+                points=vertices,
+                dxfattribs=dict(layer=layer),
             )
 
 
