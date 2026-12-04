@@ -1,6 +1,6 @@
 from __future__ import annotations
 from typing import TypeVar, Generic
-from collections.abc import Sequence
+from collections.abc import Sequence, Callable
 import abc
 import dataclasses
 import numpy as np
@@ -226,9 +226,34 @@ class AbstractRayVectorArray(
         unit: u.Unit,
         transformation: None | na.transformations.AbstractTransformation = None,
         axis: None | str = None,
-        layer: str = "rays",
+        layer: str | Callable[[dict[str, int]], str] = "rays",
+        where: None | na.AbstractScalar = None,
         **kwargs,
     ) -> None:
+        """
+        Draw the path of each ray which passes the whole system as a
+        polyline.
+
+        Parameters
+        ----------
+        dxf
+            The model space of the open DXF file.
+        unit
+            The length units to use for this file.
+        transformation
+            An additional transformation to apply to the rays.
+        axis
+            The logical axis along which each ray visits the surfaces.
+        layer
+            The layer to draw on, or a function giving the layer of the ray at
+            each index.
+        where
+            Which of the rays to draw.
+            If :obj:`None` (the default), every ray which passes the whole
+            system is drawn.
+        kwargs
+            Unused.
+        """
 
         if axis is None:  # pragma: nocover
             raise ValueError("`axis` cannot be None.")
@@ -239,39 +264,46 @@ class AbstractRayVectorArray(
             transformation=transformation,
         )
 
-        layer = mixins._dxf_layer(dxf, layer, color=1)
-
-        mask = self.unvignetted[{axis: ~0}]
-
         position = self.position
-
-        position = position[mask]
 
         if transformation is not None:
             position = transformation(position)
 
-        position = position.broadcasted
+        mask = self.unvignetted[{axis: ~0}]
+        if where is not None:
+            mask = mask & where
 
-        x = na.as_named_array(position.x)
-        y = na.as_named_array(position.y)
-        z = na.as_named_array(position.z)
+        shape = na.broadcast_shapes(na.shape(position), na.shape(mask))
+        shape_ray = {a: n for a, n in shape.items() if a != axis}
+        axes = tuple(shape_ray) + (axis,)
 
-        for index in x.ndindex(axis_ignored=axis):
+        mask = na.as_named_array(mask).broadcast_to(shape_ray).ndarray
+        mask = np.asarray(mask, dtype=bool).reshape(-1)
 
-            vertices = np.stack(
-                arrays=[
-                    x[index].ndarray,
-                    y[index].ndarray,
-                    z[index].ndarray,
-                ],
-                axis=~0,
-            )
+        vertices = np.stack(
+            arrays=[
+                na.as_named_array(c).broadcast_to(shape).ndarray_aligned(axes)
+                for c in (position.x, position.y, position.z)
+            ],
+            axis=~0,
+        )
+        vertices = vertices.to_value(unit).reshape(-1, shape[axis], 3)
 
-            vertices = vertices.to_value(unit)
+        # The layer of every ray is looked up from its index, and each
+        # distinct layer is added to the file only once.
+        layers = dict()
+        for i in np.flatnonzero(mask):
+            if isinstance(layer, str):
+                name = layer
+            else:
+                index = np.unravel_index(i, tuple(shape_ray.values()))
+                name = layer(dict(zip(shape_ray, (int(j) for j in index))))
+            if name not in layers:
+                layers[name] = mixins._dxf_layer(dxf, name, color=1)
 
             dxf.add_polyline3d(
-                points=vertices,
-                dxfattribs=dict(layer=layer),
+                points=vertices[i],
+                dxfattribs=dict(layer=layers[name]),
             )
 
 

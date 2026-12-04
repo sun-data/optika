@@ -703,6 +703,130 @@ class _Sampling(NamedTuple):
     """The logical axes of the pupil grid."""
 
 
+def _extremes(points: np.ndarray, directions: np.ndarray) -> list[int]:
+    """
+    The indices of the point nearest the centroid of some points, and of the
+    point furthest from it along each of several directions.
+
+    Of the points that lie within a twentieth of their extent of the furthest
+    along a direction, the one nearest the line through the centroid along
+    that direction is taken. The edge of a flat side, which a grid of rays
+    reaches only roughly after it has passed through the optics, is then
+    sampled near its middle rather than at a corner.
+
+    Parameters
+    ----------
+    points
+        The points, with the components of each along the last axis.
+    directions
+        The unit vectors to look along, one per row.
+    """
+    offset = points - points.mean(axis=0)
+    result = [int(np.argmin(np.square(offset).sum(~0)))]
+    for direction in directions:
+        along = offset @ direction
+        across = np.linalg.norm(offset - along[..., np.newaxis] * direction, axis=~0)
+        far = along >= along.max() - (along.max() - along.min()) / 20
+        index = int(np.flatnonzero(far)[np.argmin(across[far])])
+        if index not in result:
+            result.append(index)
+    return result
+
+
+def _directions(num: int) -> np.ndarray:
+    """``num`` unit vectors in the plane, evenly spaced in angle from ``+x``."""
+    angle = 2 * np.pi * np.arange(num) / num
+    return np.stack([np.cos(angle), np.sin(angle)], axis=~0)
+
+
+def _where_rays_sparse(
+    system: "AbstractSequentialSystem",
+    rays: optika.rays.AbstractRayVectorArray,
+) -> na.ScalarArray:
+    """
+    Pick out a few of the rays traced through a system which together show
+    the path of its beam.
+
+    For each wavelength, and each index of the system along its own logical
+    axes, such as the channels of an instrument, the field points at the
+    middle and at the edges of the field of view are taken, and for each of
+    those, the rays at the middle of the beam and around its edge.
+    The edges are found from where the rays which pass through the whole
+    system cross the field stop and the pupil stop, in the coordinates of
+    each stop. So they are found the same way whatever the grid of the
+    system, whether its coordinates are normalized or polar, and whatever the
+    shape of its stops.
+
+    Parameters
+    ----------
+    system
+        The system the rays were traced through.
+    rays
+        The rays traced through every surface of the system, along
+        :attr:`~AbstractSequentialSystem.axis_surface`, in global coordinates.
+    """
+    axis = system.axis_surface
+    grid = system.grid_input
+
+    shape = {a: n for a, n in na.shape(rays).items() if a != axis}
+
+    # The axes along which the field and the pupil vary, which do not
+    # include the axes they share with the wavelength or with the system.
+    axes_other = set(na.shape(grid.wavelength)) | set(system.shape)
+    axes_field = [a for a in na.shape(grid.field) if a not in axes_other]
+    axes_other |= set(axes_field)
+    axes_pupil = [a for a in na.shape(grid.pupil) if a not in axes_other]
+    axes_field = [a for a in axes_field if a in shape]
+    axes_pupil = [a for a in axes_pupil if a in shape]
+    axes_rest = [a for a in shape if a not in axes_field + axes_pupil]
+    axes = axes_rest + axes_field + axes_pupil
+
+    num_rest = int(np.prod([shape[a] for a in axes_rest]))
+    num_field = int(np.prod([shape[a] for a in axes_field]))
+    num_pupil = int(np.prod([shape[a] for a in axes_pupil]))
+
+    def numpy(a: na.AbstractScalar) -> np.ndarray:
+        a = na.as_named_array(a).broadcast_to(shape).ndarray_aligned(axes)
+        a = getattr(a, "value", a)
+        return np.asarray(a).reshape(num_rest, num_field, num_pupil)
+
+    def on_stop(index: int) -> np.ndarray:
+        position = rays.position[{axis: index}]
+        transformation = system.surfaces_all[index].transformation
+        if transformation is not None:
+            position = transformation.inverse(position)
+        x, y = position.x, position.y
+        if na.unit(x) is not None:
+            y = y.to(na.unit(x))
+        return np.stack([numpy(x), numpy(y)], axis=~0)
+
+    unvignetted = numpy(rays.unvignetted[{axis: ~0}]).astype(bool)
+    field = on_stop(system.index_field_stop)
+    pupil = on_stop(system.index_pupil_stop)
+
+    result = np.zeros((num_rest, num_field, num_pupil), dtype=bool)
+    for i in range(num_rest):
+        passes = unvignetted[i]
+        index_field = np.flatnonzero(passes.any(~0))
+        if index_field.size == 0:
+            continue
+        # The field point of each grid point is where its rays cross the
+        # field stop on average, which is the same point for every ray if
+        # the field stop is in focus.
+        field_i = field[i, index_field]
+        passes_field = passes[index_field, :, np.newaxis]
+        field_i = np.where(passes_field, field_i, 0).sum(1) / passes_field.sum(1)
+        for f in index_field[_extremes(field_i, _directions(4))]:
+            index_pupil = np.flatnonzero(passes[f])
+            pupil_f = pupil[i, f, index_pupil]
+            result[i, f, index_pupil[_extremes(pupil_f, _directions(8))]] = True
+
+    return na.ScalarArray(
+        ndarray=result.reshape([shape[a] for a in axes]),
+        axes=tuple(axes),
+    )
+
+
 @dataclasses.dataclass(eq=False, repr=False)
 class AbstractSequentialSystem(
     optika.mixins.DxfWritable,
@@ -6381,9 +6505,12 @@ class AbstractSequentialSystem(
         dxf: ezdxf.layouts.Modelspace,
         unit: u.Unit,
         transformation: None | na.transformations.AbstractTransformation = None,
-        rays: bool = True,
+        rays: bool | Literal["sparse"] = True,
         **kwargs,
     ) -> None:
+
+        if rays not in (True, False, "sparse"):
+            raise ValueError(f"`rays` must be True, False or 'sparse', got {rays!r}.")
 
         # `surfaces_all` already carries `self.transformation` on the optics,
         # so only the caller's transformation is applied here on top of each
@@ -6409,17 +6536,38 @@ class AbstractSequentialSystem(
             )
 
         # The rays can number in the tens of thousands, too many for a CAD
-        # program to handle comfortably in a model of the mounts.
-        if not rays:
+        # program to handle comfortably in a model of the mounts, so they can
+        # be left out, or thinned to the few that show the path of the beam.
+        if rays is False:
             return
 
-        rays = self.raytrace().outputs
+        # Only the paths of the rays are drawn, so their intensity is left
+        # uncomputed.
+        traced = self.raytrace(efficiency=False).outputs
 
-        rays._write_to_dxf(
+        where = None
+        if rays == "sparse":
+            where = _where_rays_sparse(self, traced)
+
+        # Like the surfaces, the rays through each index of the system along
+        # its own logical axes, such as each channel, are drawn on a layer of
+        # their own.
+        axes = tuple(self.shape)
+
+        def layer(index: dict[str, int]) -> str:
+            name = "rays"
+            for axis in axes:
+                if axis in index:
+                    name = f"{name}_{axis}{index[axis]}"
+            return name
+
+        traced._write_to_dxf(
             dxf=dxf,
             unit=unit,
             transformation=transformation,
             axis=self.axis_surface,
+            layer=layer,
+            where=where,
             **kwargs,
         )
 

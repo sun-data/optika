@@ -454,7 +454,8 @@ class DxfWritable(abc.ABC):
         on ``<name>_vertex``. Rays are drawn on ``rays``.
         If a surface stands for several, such as the channels of an
         instrument, each is drawn on its own layers, named after its index
-        along each logical axis, like ``<name>_channel0_clear``.
+        along each logical axis, like ``<name>_channel0_clear``, and so are
+        the rays through each, like ``rays_channel0``.
 
         Parameters
         ----------
@@ -468,9 +469,15 @@ class DxfWritable(abc.ABC):
         length_axes
             The length of the axes drawn at the vertex of each surface.
         kwargs
-            Additional keyword arguments passed to the drawing of this object,
-            such as ``rays=False`` to leave the rays out of the drawing of a
-            sequential system.
+            Additional keyword arguments passed to the drawing of this object.
+            A sequential system takes ``rays``: :obj:`True` (the default)
+            draws every ray which passes the system, :obj:`False` leaves the
+            rays out, and ``"sparse"`` draws just enough of them to show the
+            path of the beam. At each wavelength, and through each channel,
+            those are the rays through the middle and the four edges of the
+            field of view, each at the middle of the beam and at eight points
+            around its edge, which is few enough for a CAD program to handle
+            in a model of the mounts.
         """
         # The nominal value is taken before anything is computed, rather than
         # from the results, so that quantities like the rays of a system are
