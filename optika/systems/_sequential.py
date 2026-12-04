@@ -6381,6 +6381,7 @@ class AbstractSequentialSystem(
         dxf: ezdxf.layouts.Modelspace,
         unit: u.Unit,
         transformation: None | na.transformations.AbstractTransformation = None,
+        rays: bool = True,
         **kwargs,
     ) -> None:
 
@@ -6406,6 +6407,11 @@ class AbstractSequentialSystem(
                 layer=layer,
                 **kwargs,
             )
+
+        # The rays can number in the tens of thousands, too many for a CAD
+        # program to handle comfortably in a model of the mounts.
+        if not rays:
+            return
 
         rays = self.raytrace().outputs
 

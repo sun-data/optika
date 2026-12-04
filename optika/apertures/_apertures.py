@@ -1,6 +1,7 @@
 import abc
 import dataclasses
 import functools
+from typing import Callable
 import numpy as np
 import numpy.typing as npt
 import matplotlib.axes
@@ -460,7 +461,7 @@ class AbstractAperture(
             return None
 
         if sag is not None:
-            wire.z = sag(wire)
+            wire = _lift(sag, wire)
 
         if unit is not None:
             wire = wire.to(unit)
@@ -502,7 +503,7 @@ class AbstractAperture(
         unit: u.Unit,
         transformation: None | na.transformations.AbstractTransformation = None,
         sag: None | optika.sags.AbstractSag = None,
-        layer: str = "0",
+        layer: str | Callable[[dict[str, int]], str] = "0",
         **kwargs,
     ) -> None:
 

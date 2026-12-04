@@ -153,6 +153,28 @@ class AbstractTestAbstractSequentialSystem(
         result = a.object_is_at_infinity
         assert isinstance(result, bool)
 
+    def test_to_dxf_rays(self, a: optika.systems.AbstractSequentialSystem, tmp_path):
+        """
+        The rays can be left out of a drawing, leaving the surfaces as they
+        were.
+        """
+        with_rays = tmp_path / "with_rays.dxf"
+        without_rays = tmp_path / "without_rays.dxf"
+        a.to_dxf(with_rays, unit=u.mm)
+        a.to_dxf(without_rays, unit=u.mm, rays=False)
+
+        with_rays = test_mixins.dxf_entities(with_rays)
+        without_rays = test_mixins.dxf_entities(without_rays)
+        assert any(e[1] == "rays" for e in with_rays)
+        assert not any(e[1] == "rays" for e in without_rays)
+        assert [e for e in with_rays if e[1] != "rays"] == without_rays
+
+        # every surface has its vertex drawn on layers of its own
+        layers = {e[1] for e in without_rays if e[0] == "POINT"}
+        assert len(layers) == sum(
+            max(1, int(np.prod(list(s.shape.values())))) for s in a.surfaces_all
+        )
+
     def test_image_seed(self, a: optika.systems.AbstractSequentialSystem) -> None:
         scene = na.FunctionArray(
             inputs=na.SpectralPositionalVectorArray(

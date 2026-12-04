@@ -1,7 +1,7 @@
 """Mixin classes used throughout this package."""
 
 from __future__ import annotations
-from typing import Any, Self
+from typing import Any, Callable, Self
 import abc
 import dataclasses
 import pathlib
@@ -376,7 +376,7 @@ def _dxf_polylines(
     points: na.AbstractCartesian3dVectorArray,
     axis: str,
     unit: u.UnitBase,
-    layer: str,
+    layer: str | Callable[[dict[str, int]], str],
     close: bool = False,
 ) -> None:
     """
@@ -393,7 +393,8 @@ def _dxf_polylines(
     unit
         The length unit of the file.
     layer
-        The layer on which to draw the polylines.
+        The layer on which to draw the polylines, or a function giving the
+        layer of the polyline at each index.
     close
         Whether each polyline is a closed loop.
         If the last vertex repeats the first, as the wire of an aperture
@@ -423,7 +424,7 @@ def _dxf_polylines(
         dxf.add_polyline3d(
             points=vertices,
             close=close,
-            dxfattribs=dict(layer=layer),
+            dxfattribs=dict(layer=layer if isinstance(layer, str) else layer(index)),
         )
 
 
@@ -436,6 +437,7 @@ class DxfWritable(abc.ABC):
         unit: u.Unit,
         transformation: None | na.transformations.AbstractTransformation = None,
         length_axes: u.Quantity = 10 * u.mm,
+        **kwargs,
     ):
         """
         Write a drawing of this object to a DXF file.
@@ -450,6 +452,9 @@ class DxfWritable(abc.ABC):
         ``<name>_mechanical``, the back of its substrate on
         ``<name>_substrate``, and the vertex of its sag, with the sag's axes,
         on ``<name>_vertex``. Rays are drawn on ``rays``.
+        If a surface stands for several, such as the channels of an
+        instrument, each is drawn on its own layers, named after its index
+        along each logical axis, like ``<name>_channel0_clear``.
 
         Parameters
         ----------
@@ -462,6 +467,10 @@ class DxfWritable(abc.ABC):
             before writing to the DXF file.
         length_axes
             The length of the axes drawn at the vertex of each surface.
+        kwargs
+            Additional keyword arguments passed to the drawing of this object,
+            such as ``rays=False`` to leave the rays out of the drawing of a
+            sequential system.
         """
         # The nominal value is taken before anything is computed, rather than
         # from the results, so that quantities like the rays of a system are
@@ -475,6 +484,7 @@ class DxfWritable(abc.ABC):
             unit=unit,
             transformation=na.nominal(transformation),
             length_axes=length_axes,
+            **kwargs,
         )
 
         doc.saveas(file)
