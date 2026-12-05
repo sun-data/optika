@@ -153,6 +153,76 @@ class AbstractTestAbstractSequentialSystem(
         result = a.object_is_at_infinity
         assert isinstance(result, bool)
 
+    def test_to_dxf_rays(self, a: optika.systems.AbstractSequentialSystem, tmp_path):
+        """
+        The rays can be left out of a drawing, leaving the surfaces as they
+        were.
+        """
+        with_rays = tmp_path / "with_rays.dxf"
+        without_rays = tmp_path / "without_rays.dxf"
+        a.to_dxf(with_rays, unit=u.mm)
+        a.to_dxf(without_rays, unit=u.mm, rays=False)
+
+        sparse = tmp_path / "sparse.dxf"
+        a.to_dxf(sparse, unit=u.mm, rays="sparse")
+
+        with_rays = test_mixins.dxf_entities(with_rays)
+        without_rays = test_mixins.dxf_entities(without_rays)
+        sparse = test_mixins.dxf_entities(sparse)
+
+        def is_ray(e) -> bool:
+            return e[1] == "rays" or e[1].startswith("rays_")
+
+        rays_all = [e for e in with_rays if is_ray(e)]
+        rays_sparse = [e for e in sparse if is_ray(e)]
+        assert rays_all
+        assert not any(is_ray(e) for e in without_rays)
+        assert [e for e in with_rays if not is_ray(e)] == without_rays
+        assert [e for e in sparse if not is_ray(e)] == without_rays
+
+        # the sparse rays are a few of the same rays, on the same layers
+        assert 0 < len(rays_sparse) < len(rays_all)
+        drawn = {(e[1], tuple(e[3])) for e in rays_all}
+        assert all((e[1], tuple(e[3])) in drawn for e in rays_sparse)
+
+        # the rays through each index of the system have a layer of their own
+        layers = {"rays"}
+        for index in na.ndindex(a.shape):
+            layers.add("rays" + "".join(f"_{k}{i}" for k, i in index.items()))
+        assert {e[1] for e in rays_all} <= layers
+
+        # every surface has its vertex drawn on layers of its own
+        layers = {e[1] for e in without_rays if e[0] == "POINT"}
+        assert len(layers) == sum(
+            max(1, int(np.prod(list(s.shape.values())))) for s in a.surfaces_all
+        )
+
+    def test_where_rays_sparse(self, a: optika.systems.AbstractSequentialSystem):
+        """
+        A few rays are picked at each wavelength and index of the system,
+        all of them rays which pass the whole system, so long as any do.
+        """
+        axis = a.axis_surface
+        grid = a.grid_input
+        traced = a.raytrace(efficiency=False).outputs
+        where = optika.systems._sequential._where_rays_sparse(a, traced)
+        passes = na.as_named_array(traced.unvignetted[{axis: ~0}])
+
+        assert not np.any(where & ~passes)
+
+        axes_other = set(na.shape(grid.wavelength)) | set(a.shape)
+        axes = [
+            ax
+            for ax in where.shape
+            if ax not in axes_other
+            and (ax in na.shape(grid.field) or ax in na.shape(grid.pupil))
+        ]
+        count = where.sum(axes)
+        assert np.all((count > 0) == passes.broadcast_to(where.shape).any(axes))
+        # the middle and four edges of the field, and the middle of the
+        # beam and eight points around its edge for each
+        assert np.all(count <= 5 * 9)
+
     def test_image_seed(self, a: optika.systems.AbstractSequentialSystem) -> None:
         scene = na.FunctionArray(
             inputs=na.SpectralPositionalVectorArray(
@@ -1213,6 +1283,57 @@ _grid_input_wavelength = optika.vectors.ObjectVectorArray(
 )
 class TestSequentialSystem(AbstractTestAbstractSequentialSystem):
     pass
+
+
+def test_extremes():
+    """
+    On a square grid, the point at the middle is picked, the middle of each
+    side rather than one of its corners, and each corner along a diagonal.
+    """
+    x, y = np.meshgrid(np.linspace(-1, 1, 11), np.linspace(-1, 1, 11))
+    points = np.stack([x.ravel(), y.ravel()], axis=~0)
+    directions = optika.systems._sequential._directions(8)
+    result = optika.systems._sequential._extremes(points, directions)
+    expected = [
+        (0, 0),
+        (1, 0),
+        (1, 1),
+        (0, 1),
+        (-1, 1),
+        (-1, 0),
+        (-1, -1),
+        (0, -1),
+        (1, -1),
+    ]
+    assert np.allclose(points[result], expected)
+
+    # a single point is picked once
+    assert optika.systems._sequential._extremes(points[:1], directions) == [0]
+
+
+def test_to_dxf_rays_channels(tmp_path):
+    """
+    The rays through each channel of a system are drawn on a layer of their
+    own, sparse or not.
+    """
+    system = dataclasses.replace(
+        _system_newtonian,
+        transformation=na.transformations.Cartesian3dTranslation(
+            x=na.linspace(0, 10, axis="channel", num=2) * u.mm,
+        ),
+    )
+    for rays in [True, "sparse"]:
+        file = tmp_path / "rays.dxf"
+        system.to_dxf(file, unit=u.mm, rays=rays)
+        layers = {
+            e[1] for e in test_mixins.dxf_entities(file) if e[1].startswith("rays")
+        }
+        assert layers == {"rays_channel0", "rays_channel1"}
+
+
+def test_to_dxf_rays_invalid(tmp_path):
+    with pytest.raises(ValueError, match="`rays` must be"):
+        _system_newtonian.to_dxf(tmp_path / "rays.dxf", unit=u.mm, rays="all")
 
 
 def test_transformation_moves_optics_not_object():

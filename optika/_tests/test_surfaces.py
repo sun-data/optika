@@ -5,6 +5,7 @@ import mpl_toolkits.mplot3d.art3d
 import numpy as np
 import astropy.units as u
 import named_arrays as na
+import ezdxf
 import optika
 from . import test_mixins
 from . import test_propagators
@@ -323,6 +324,238 @@ def test_plot_substrate_without_vertices():
 
     assert "wall" in result
     assert na.shape(result["wall"])["vertex"] > 2
+
+
+def _surface_dxf(
+    transformation: None | na.transformations.AbstractTransformation = None,
+) -> optika.surfaces.Surface:
+    """
+    A mirror on a substrate whose sag is decentered, pistoned and tilted with
+    respect to the surface, as the sag of an off-axis segment of a parent
+    surface is.
+    """
+    if transformation is None:
+        transformation = na.transformations.TransformationList(
+            [
+                na.transformations.Cartesian3dRotationX(10 * u.deg),
+                na.transformations.Cartesian3dTranslation(y=20 * u.mm, z=100 * u.mm),
+            ]
+        )
+    return optika.surfaces.Surface(
+        name="mirror",
+        sag=optika.sags.SphericalSag(
+            radius=-400 * u.mm,
+            transformation=na.transformations.TransformationList(
+                [
+                    na.transformations.Cartesian3dRotationY(4 * u.deg),
+                    na.transformations.Cartesian3dTranslation(x=3 * u.mm, z=2 * u.mm),
+                ]
+            ),
+        ),
+        material=_substrate,
+        aperture=optika.apertures.RegularPolygonalAperture(
+            radius=40 * u.mm,
+            num_vertices=8,
+        ),
+        aperture_mechanical=optika.apertures.RegularPolygonalAperture(
+            radius=50 * u.mm,
+            num_vertices=8,
+        ),
+        transformation=transformation,
+    )
+
+
+def _dxf_layer(file, layer: str) -> list[tuple]:
+    """The entities on one layer of a DXF file, as `dxf_entities` gives them."""
+    return [e for e in test_mixins.dxf_entities(file) if e[1] == layer]
+
+
+def _in_sag(
+    surface: optika.surfaces.Surface,
+    points: list[tuple],
+) -> na.Cartesian3dVectorArray:
+    """Points of a drawing of `surface` in the coordinates of its sag."""
+    points = np.array(points)
+    result = na.Cartesian3dVectorArray(
+        x=na.ScalarArray(points[:, 0], axes="p") << u.mm,
+        y=na.ScalarArray(points[:, 1], axes="p") << u.mm,
+        z=na.ScalarArray(points[:, 2], axes="p") << u.mm,
+    )
+    result = surface.transformation.inverse(result)
+    return surface.sag.transformation.inverse(result)
+
+
+def _xyz(a: na.AbstractCartesian3dVectorArray) -> np.ndarray:
+    """The coordinates of points along the `p` axis, in millimeters."""
+    a = a.broadcasted
+    return np.stack([a.x.ndarray, a.y.ndarray, a.z.ndarray], axis=~0).to_value(u.mm)
+
+
+def test_to_dxf_apertures_on_sag(tmp_path):
+    """
+    The edges of the apertures lie on the sag, even when the sag is pistoned
+    and tilted with respect to the surface.
+
+    Taking the height the sag gives in its own coordinates as the height in
+    the surface's put the edges off the sag by the piston, and by the tilt
+    times the distance from the vertex.
+    """
+    surface = _surface_dxf()
+    file = tmp_path / "surface.dxf"
+    surface.to_dxf(file, unit=u.mm)
+
+    sag = surface.sag.replace(transformation=None)
+    for layer in ["mirror_clear", "mirror_mechanical"]:
+        (entity,) = _dxf_layer(file, layer)
+        kind, _, _, points = entity
+        assert kind == "POLYLINE"
+        assert points[~0] is True
+        # the wire repeats its first point to close itself, which the closed
+        # polyline does instead
+        assert len(points[:~0]) == len(set(points[:~0]))
+        a = _in_sag(surface, points[:~0])
+        assert np.allclose(a.z.ndarray, sag(a).ndarray, rtol=0, atol=1e-9 * u.mm)
+
+
+def test_to_dxf_vertex(tmp_path):
+    """
+    The vertex of the sag is drawn with its axes, so a part can be placed and
+    clocked against it.
+    """
+    surface = _surface_dxf()
+    length = 7 * u.mm
+    file = tmp_path / "surface.dxf"
+    surface.to_dxf(file, unit=u.mm, length_axes=length)
+
+    entities = _dxf_layer(file, "mirror_vertex")
+    points = [e for e in entities if e[0] == "POINT"]
+    lines = [e for e in entities if e[0] == "LINE"]
+    assert len(points) == 1
+    assert len(lines) == 3
+
+    (vertex,) = points[0][3]
+    assert np.allclose(_xyz(_in_sag(surface, [vertex])), 0, atol=1e-9)
+
+    for (_, _, color, (start, end)), axis in zip(lines, ["x", "y", "z"]):
+        assert start == vertex
+        assert color == dict(x=1, y=3, z=5)[axis]
+        (tip,) = _xyz(_in_sag(surface, [end]))
+        expected = length.to_value(u.mm) * (np.array(["x", "y", "z"]) == axis)
+        assert np.allclose(tip, expected, atol=1e-9)
+
+
+def test_to_dxf_vertex_each(tmp_path):
+    """Every surface of an array of surfaces has its own vertex drawn."""
+    transformation = na.transformations.Cartesian3dTranslation(
+        x=na.linspace(0, 200, axis="channel", num=3) * u.mm,
+    )
+    surface = _surface_dxf(transformation)
+    file = tmp_path / "surface.dxf"
+    surface.to_dxf(file, unit=u.mm)
+
+    # each on its own layers, so each can be picked out on its own
+    x = []
+    for i in range(3):
+        for role in ["clear", "mechanical", "substrate"]:
+            assert _dxf_layer(file, f"mirror_channel{i}_{role}")
+        entities = _dxf_layer(file, f"mirror_channel{i}_vertex")
+        (point,) = [e for e in entities if e[0] == "POINT"]
+        x.append(point[3][0][0])
+    assert np.allclose(np.diff(x), 100)
+
+
+def test_to_dxf_substrate(tmp_path):
+    """
+    The back of the substrate is flat and a thickness behind the vertex of the
+    sag, and joined to the surface at each vertex of the mechanical aperture.
+    """
+    surface = _surface_dxf()
+    thickness = surface.material.substrate.thickness
+    file = tmp_path / "surface.dxf"
+    surface.to_dxf(file, unit=u.mm)
+
+    entities = _dxf_layer(file, "mirror_substrate")
+    backs = [e for e in entities if e[3][~0] is True]
+    edges = [e for e in entities if e[3][~0] is False]
+
+    # the substrate is on the far side of the surface from its normal
+    sag = surface.sag.replace(transformation=None)
+    normal = sag.normal(na.Cartesian3dVectorArray() * u.mm)
+    depth = -np.sign(na.value(normal.z)) * thickness
+
+    (back,) = backs
+    a = _in_sag(surface, back[3][:~0])
+    assert np.allclose(a.z.ndarray, depth)
+
+    assert len(edges) == surface.aperture_mechanical.num_vertices
+    for _, _, _, points in edges:
+        ends = _in_sag(surface, points[:~0])
+        front, behind = _xyz(ends)
+        assert np.isclose(front[2], sag(ends).ndarray[0].to_value(u.mm))
+        assert np.allclose(front[:2], behind[:2])
+        assert np.isclose(behind[2], depth.to_value(u.mm))
+
+
+def _plotted(surface: optika.surfaces.Surface, key: tuple[str, ...]) -> np.ndarray:
+    """
+    The points plotted for one part of the drawing of a surface, found by
+    plotting it from the side twice, as :math:`x, z` and as :math:`y, z`.
+    """
+    xyz = []
+    for components in [("x", "z"), ("y", "z")]:
+        fig, ax = plt.subplots()
+        result = surface.plot(ax=ax, components=components)
+        for k in key:
+            result = result[k]
+        lines = np.atleast_1d(result.ndarray).flat
+        xyz.append(
+            np.concatenate(
+                [np.stack([a.get_xdata(), a.get_ydata()], axis=~0) for a in lines]
+            )
+        )
+        plt.close(fig)
+    (x, z), (y, _) = xyz[0].T, xyz[1].T
+    return np.stack([x, y, z], axis=~0)
+
+
+def test_plot_on_sag():
+    """
+    The edges of the apertures, and the substrate joined to them, are plotted
+    on the sag, even when the sag is pistoned and tilted with respect to the
+    surface.
+    """
+    surface = _surface_dxf().replace(transformation=None)
+    sag = surface.sag.replace(transformation=None)
+    thickness = surface.material.substrate.thickness
+    depth = -np.sign(na.value(sag.normal(na.Cartesian3dVectorArray() * u.mm).z))
+    depth = depth * thickness.to_value(u.mm)
+
+    def in_sag(points: np.ndarray) -> na.Cartesian3dVectorArray:
+        result = na.Cartesian3dVectorArray(
+            *[na.ScalarArray(c, axes="p") << u.mm for c in points.T]
+        )
+        return surface.sag.transformation.inverse(result)
+
+    for key in [("aperture",), ("aperture_mechanical",)]:
+        a = in_sag(_plotted(surface, key))
+        assert np.allclose(a.z, sag(a), rtol=0, atol=1e-9 * u.mm)
+
+    # each edge of the substrate runs from the surface to the back
+    edges = _plotted(surface, ("substrate", "edges")).reshape(-1, 2, 3)
+    front = in_sag(edges[:, 0])
+    behind = in_sag(edges[:, 1])
+    assert np.allclose(front.z, sag(front), rtol=0, atol=1e-9 * u.mm)
+    assert np.allclose(behind.z.ndarray.to_value(u.mm), depth)
+    back = in_sag(_plotted(surface, ("substrate", "back")))
+    assert np.allclose(back.z.ndarray.to_value(u.mm), depth)
+
+
+def test_to_dxf_units(tmp_path):
+    """The header gives the unit of the drawing, so it opens at its true size."""
+    file = tmp_path / "surface.dxf"
+    _surface_dxf().to_dxf(file, unit=u.um)
+
+    assert ezdxf.readfile(file).units == 13
 
 
 def test_propagate_rays_multilayer_grating():
