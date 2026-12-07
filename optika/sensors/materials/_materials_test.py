@@ -1341,7 +1341,7 @@ def test_fit_eqe_recovers_parameters():
     )
     result = optika.sensors.materials.BackIlluminatedSiliconSensorMaterial.fit_eqe(
         thickness_substrate=expected.thickness_substrate,
-        depletion=optika.sensors.materials.depletion.e2v_ccd64_thick(),
+        diffusion=optika.sensors.diffusion.e2v_ccd64_thick(),
         eqe_measured=eqe,
     )
     assert np.isclose(result.thickness_oxide, expected.thickness_oxide, rtol=0.05)
@@ -1380,6 +1380,6 @@ def test_fit_eqe_not_converged(
     with pytest.raises(RuntimeError, match="did not converge"):
         optika.sensors.materials.BackIlluminatedSiliconSensorMaterial.fit_eqe(
             thickness_substrate=sensor.thickness_substrate,
-            depletion=optika.sensors.materials.depletion.e2v_ccd64_thick(),
+            diffusion=optika.sensors.diffusion.e2v_ccd64_thick(),
             eqe_measured=eqe,
         )
