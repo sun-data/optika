@@ -228,11 +228,14 @@ class AbstractRayVectorArray(
         axis: None | str = None,
         layer: str | Callable[[dict[str, int]], str] = "rays",
         where: None | na.AbstractScalar = None,
+        vignetted: bool = False,
+        layer_vignetted: str | Callable[[dict[str, int]], str] = "rays_vignetted",
         **kwargs,
     ) -> None:
         """
         Draw the path of each ray which passes the whole system as a
-        polyline.
+        polyline, and optionally the path of each ray which is stopped on the
+        way, up to the surface which stops it.
 
         Parameters
         ----------
@@ -250,7 +253,14 @@ class AbstractRayVectorArray(
         where
             Which of the rays to draw.
             If :obj:`None` (the default), every ray which passes the whole
-            system is drawn.
+            system is drawn, and every ray which is stopped if `vignetted`.
+        vignetted
+            Whether to draw the rays which are stopped on the way through the
+            system too, each up to and including where it meets the surface
+            which stops it.
+        layer_vignetted
+            The layer to draw the stopped rays on, or a function giving the
+            layer of the stopped ray at each index, like `layer`.
         kwargs
             Unused.
         """
@@ -269,16 +279,26 @@ class AbstractRayVectorArray(
         if transformation is not None:
             position = transformation(position)
 
-        mask = self.unvignetted[{axis: ~0}]
+        unvignetted = self.unvignetted
+        shape = na.broadcast_shapes(na.shape(position), na.shape(unvignetted))
         if where is not None:
-            mask = mask & where
-
-        shape = na.broadcast_shapes(na.shape(position), na.shape(mask))
+            shape = na.broadcast_shapes(shape, na.shape(where))
         shape_ray = {a: n for a, n in shape.items() if a != axis}
         axes = tuple(shape_ray) + (axis,)
+        num_surface = shape[axis]
 
-        mask = na.as_named_array(mask).broadcast_to(shape_ray).ndarray
-        mask = np.asarray(mask, dtype=bool).reshape(-1)
+        # Whether each ray is still going after each surface, so the first
+        # surface after which it is not is the surface which stopped it.
+        unvignetted = na.as_named_array(unvignetted).broadcast_to(shape)
+        unvignetted = np.asarray(unvignetted.ndarray_aligned(axes), dtype=bool)
+        unvignetted = unvignetted.reshape(-1, num_surface)
+        passes = unvignetted[:, ~0]
+        stop = np.argmin(unvignetted, axis=~0)
+
+        if where is None:
+            where = True
+        where = na.as_named_array(where).broadcast_to(shape_ray).ndarray
+        where = np.asarray(where, dtype=bool).reshape(-1)
 
         vertices = np.stack(
             arrays=[
@@ -287,24 +307,35 @@ class AbstractRayVectorArray(
             ],
             axis=~0,
         )
-        vertices = vertices.to_value(unit).reshape(-1, shape[axis], 3)
+        vertices = vertices.to_value(unit).reshape(-1, num_surface, 3)
 
         # The layer of every ray is looked up from its index, and each
-        # distinct layer is added to the file only once.
+        # distinct layer is added to the file only once. The rays which pass
+        # are drawn in red, and the rays which are stopped in gray.
         layers = dict()
-        for i in np.flatnonzero(mask):
-            if isinstance(layer, str):
-                name = layer
+
+        def draw(i: int, points: np.ndarray, layer_i, color: int) -> None:
+            if isinstance(layer_i, str):
+                name = layer_i
             else:
                 index = np.unravel_index(i, tuple(shape_ray.values()))
-                name = layer(dict(zip(shape_ray, (int(j) for j in index))))
+                name = layer_i(dict(zip(shape_ray, (int(j) for j in index))))
             if name not in layers:
-                layers[name] = mixins._dxf_layer(dxf, name, color=1)
-
+                layers[name] = mixins._dxf_layer(dxf, name, color=color)
             dxf.add_polyline3d(
-                points=vertices[i],
+                points=points,
                 dxfattribs=dict(layer=layers[name]),
             )
+
+        for i in np.flatnonzero(where & passes):
+            draw(i, vertices[i], layer, color=1)
+
+        if vignetted:
+            for i in np.flatnonzero(where & ~passes):
+                points = vertices[i, : stop[i] + 1]
+                points = points[np.isfinite(points).all(~0)]
+                if len(points) > 1:
+                    draw(i, points, layer_vignetted, color=8)
 
 
 @dataclasses.dataclass(eq=False, repr=False)

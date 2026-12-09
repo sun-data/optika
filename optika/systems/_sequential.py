@@ -742,6 +742,7 @@ def _directions(num: int) -> np.ndarray:
 def _where_rays_sparse(
     system: "AbstractSequentialSystem",
     rays: optika.rays.AbstractRayVectorArray,
+    vignetted: bool = False,
 ) -> na.ScalarArray:
     """
     Pick out a few of the rays traced through a system which together show
@@ -764,6 +765,10 @@ def _where_rays_sparse(
     rays
         The rays traced through every surface of the system, along
         :attr:`~AbstractSequentialSystem.axis_surface`, in global coordinates.
+    vignetted
+        If :obj:`True`, the edges are found from every ray of the grid, so
+        that the rays at the edges of the beam which are stopped on the way
+        are picked out as well.
     """
     axis = system.axis_surface
     grid = system.grid_input
@@ -803,6 +808,8 @@ def _where_rays_sparse(
     unvignetted = numpy(rays.unvignetted[{axis: ~0}]).astype(bool)
     field = on_stop(system.index_field_stop)
     pupil = on_stop(system.index_pupil_stop)
+    if vignetted:
+        unvignetted = np.isfinite(field).all(~0) & np.isfinite(pupil).all(~0)
 
     result = np.zeros((num_rest, num_field, num_pupil), dtype=bool)
     for i in range(num_rest):
@@ -6506,6 +6513,7 @@ class AbstractSequentialSystem(
         unit: u.Unit,
         transformation: None | na.transformations.AbstractTransformation = None,
         rays: bool | Literal["sparse"] = True,
+        vignetted: bool = False,
         **kwargs,
     ) -> None:
 
@@ -6548,18 +6556,22 @@ class AbstractSequentialSystem(
         where = None
         if rays == "sparse":
             where = _where_rays_sparse(self, traced)
+            if vignetted:
+                where = where | _where_rays_sparse(self, traced, vignetted=True)
 
         # Like the surfaces, the rays through each index of the system along
         # its own logical axes, such as each channel, are drawn on a layer of
         # their own.
         axes = tuple(self.shape)
 
-        def layer(index: dict[str, int]) -> str:
-            name = "rays"
+        def layer(index: dict[str, int], name: str = "rays") -> str:
             for axis in axes:
                 if axis in index:
                     name = f"{name}_{axis}{index[axis]}"
             return name
+
+        def layer_vignetted(index: dict[str, int]) -> str:
+            return layer(index, name="rays_vignetted")
 
         traced._write_to_dxf(
             dxf=dxf,
@@ -6568,6 +6580,8 @@ class AbstractSequentialSystem(
             axis=self.axis_surface,
             layer=layer,
             where=where,
+            vignetted=vignetted,
+            layer_vignetted=layer_vignetted,
             **kwargs,
         )
 

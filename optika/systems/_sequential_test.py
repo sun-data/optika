@@ -7,6 +7,7 @@ import matplotlib.lines
 import matplotlib.pyplot as plt
 import mpl_toolkits.mplot3d.art3d
 import pytest
+import ezdxf
 import numpy as np
 import astropy.units as u
 import named_arrays as na
@@ -196,6 +197,86 @@ class AbstractTestAbstractSequentialSystem(
         assert len(layers) == sum(
             max(1, int(np.prod(list(s.shape.values())))) for s in a.surfaces_all
         )
+
+    def test_to_dxf_rays_vignetted(
+        self,
+        a: optika.systems.AbstractSequentialSystem,
+        tmp_path,
+    ):
+        """
+        The rays which are stopped can be drawn too, each up to where it meets
+        the surface which stops it, on layers of their own.
+        """
+        passing = tmp_path / "passing.dxf"
+        both = tmp_path / "both.dxf"
+        sparse = tmp_path / "sparse.dxf"
+        a.to_dxf(passing, unit=u.mm)
+        a.to_dxf(both, unit=u.mm, vignetted=True)
+        a.to_dxf(sparse, unit=u.mm, rays="sparse", vignetted=True)
+        passing = test_mixins.dxf_entities(passing)
+        both = test_mixins.dxf_entities(both)
+        sparse = test_mixins.dxf_entities(sparse)
+
+        def is_stopped(e) -> bool:
+            return e[1].startswith("rays_vignetted")
+
+        # the rays which pass, and the surfaces, are drawn as they were
+        assert [e for e in both if not is_stopped(e)] == passing
+        stopped = [e for e in both if is_stopped(e)]
+
+        # the rays which are stopped, worked out from the raytrace
+        rays = na.nominal(a).raytrace(efficiency=False).outputs
+        axis = a.axis_surface
+        shape = na.broadcast_shapes(
+            na.shape(rays.position),
+            na.shape(rays.unvignetted),
+        )
+        axes = tuple(k for k in shape if k != axis) + (axis,)
+        unvignetted = na.as_named_array(rays.unvignetted).broadcast_to(shape)
+        unvignetted = unvignetted.ndarray_aligned(axes).reshape(-1, shape[axis])
+        position = rays.position.broadcast_to(shape)
+        position = np.stack(
+            [
+                na.as_named_array(c).ndarray_aligned(axes).to_value(u.mm)
+                for c in (position.x, position.y, position.z)
+            ],
+            axis=~0,
+        ).reshape(-1, shape[axis], 3)
+        ends = []
+        for i in np.flatnonzero(~unvignetted[:, ~0]):
+            index_stop = np.argmin(unvignetted[i])
+            path = position[i, : index_stop + 1]
+            path = path[np.isfinite(path).all(~0)]
+            if len(path) > 1:
+                ends.append(tuple(path[~0]))
+
+        # each is drawn once, on layers of a color of their own, and ends
+        # where it meets the surface which stops it
+        assert len(stopped) == len(ends)
+        if ends:
+            drawn = np.array(sorted(e[3][-2] for e in stopped))
+            assert np.allclose(drawn, np.array(sorted(ends)))
+            layers = ezdxf.readfile(tmp_path / "both.dxf").layers
+            color = {layers.get(e[1]).color for e in stopped}
+            color_passing = {
+                layers.get(e[1]).color for e in passing if e[1].startswith("rays")
+            }
+            assert not color & color_passing
+
+        # the sparse drawing picks out a few of the same rays
+        drawn = {(e[1], tuple(e[3])) for e in both}
+        rays_sparse = [e for e in sparse if e[1].startswith("rays")]
+        assert all((e[1], tuple(e[3])) in drawn for e in rays_sparse)
+        if stopped:
+            assert 0 < sum(is_stopped(e) for e in sparse) < len(stopped)
+
+        # the stopped rays through each index of the system have layers of
+        # their own
+        layers = set()
+        for index in na.ndindex(a.shape):
+            name = "".join(f"_{k}{i}" for k, i in index.items())
+            layers.add("rays_vignetted" + name)
+        assert {e[1] for e in stopped} <= layers
 
     def test_where_rays_sparse(self, a: optika.systems.AbstractSequentialSystem):
         """

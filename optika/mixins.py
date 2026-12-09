@@ -477,7 +477,13 @@ class DxfWritable(abc.ABC):
             those are the rays through the middle and the four edges of the
             field of view, each at the middle of the beam and at eight points
             around its edge, which is few enough for a CAD program to handle
-            in a model of the mounts.
+            in a model of the mounts. It also takes ``vignetted``: if
+            :obj:`True`, the rays which are stopped on the way are drawn too,
+            each up to where it meets the surface which stops it, on layers of
+            their own, ``rays_vignetted`` or ``rays_vignetted_channel0`` and
+            so on. With ``"sparse"``, the rays at the edges of the whole grid
+            of rays are then drawn as well as those at the edges of the beam
+            which passes.
         """
         # The nominal value is taken before anything is computed, rather than
         # from the results, so that quantities like the rays of a system are
