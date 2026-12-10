@@ -2,6 +2,7 @@ from typing import Sequence, Callable, Any, ClassVar, Literal, NamedTuple
 import abc
 import collections.abc
 import dataclasses
+import pathlib
 import functools
 import itertools
 import ezdxf.layouts
@@ -771,18 +772,14 @@ def _where_rays_sparse(
         are picked out as well.
     """
     axis = system.axis_surface
-    grid = system.grid_input
 
     shape = {a: n for a, n in na.shape(rays).items() if a != axis}
 
-    # The axes along which the field and the pupil vary, which do not
-    # include the axes they share with the wavelength or with the system.
-    axes_other = set(na.shape(grid.wavelength)) | set(system.shape)
-    axes_field = [a for a in na.shape(grid.field) if a not in axes_other]
-    axes_other |= set(axes_field)
-    axes_pupil = [a for a in na.shape(grid.pupil) if a not in axes_other]
-    axes_field = [a for a in axes_field if a in shape]
-    axes_pupil = [a for a in axes_pupil if a in shape]
+    # The axes along which the field and the pupil vary are those the system
+    # declares, so that any other axis of the grid, even one the field or
+    # the pupil varies along, is told apart as the rest of the system does.
+    axes_field = [a for a in system.axis_field_ if a in shape]
+    axes_pupil = [a for a in system.axis_pupil_ if a in shape]
     axes_rest = [a for a in shape if a not in axes_field + axes_pupil]
     axes = axes_rest + axes_field + axes_pupil
 
@@ -6506,6 +6503,70 @@ class AbstractSequentialSystem(
             )
 
         return fig, ax
+
+    def to_dxf(
+        self,
+        file: pathlib.Path,
+        unit: u.Unit,
+        transformation: None | na.transformations.AbstractTransformation = None,
+        length_axes: u.Quantity = 10 * u.mm,
+        rays: bool | Literal["sparse"] = True,
+        vignetted: bool = False,
+    ) -> None:
+        """
+        Write a drawing of this system, its surfaces and its rays, to a DXF file.
+
+        A DXF file cannot represent uncertainty, so if this system has any
+        uncertain parameters, the drawing is of its nominal value.
+
+        The file's header records `unit`, so a CAD program can place the
+        drawing at its true size without being told the units.
+        Each surface is drawn on its own layers, named after the surface:
+        its clear aperture on ``<name>_clear``, its mechanical aperture on
+        ``<name>_mechanical``, the back of its substrate on
+        ``<name>_substrate``, and the vertex of its sag, with the sag's axes,
+        on ``<name>_vertex``. Rays are drawn on ``rays``.
+        If a surface stands for several, such as the channels of an
+        instrument, each is drawn on its own layers, named after its index
+        along each logical axis, like ``<name>_channel0_clear``, and so are
+        the rays through each, like ``rays_channel0``.
+
+        Parameters
+        ----------
+        file
+            The path of the DXF file to write.
+        unit
+            The length units to use for this file.
+        transformation
+            An additional transformation to apply to the coordinate system
+            before writing to the DXF file.
+        length_axes
+            The length of the axes drawn at the vertex of each surface.
+        rays
+            Which of the rays which pass the system to draw. :obj:`True` (the
+            default) draws every one, :obj:`False` leaves the rays out, and
+            ``"sparse"`` draws just enough of them to show the path of the
+            beam. At each wavelength, and through each channel, those are the
+            rays through the middle and the four edges of the field of view,
+            each at the middle of the beam and at eight points around its
+            edge, which is few enough for a CAD program to handle in a model
+            of the mounts.
+        vignetted
+            If :obj:`True`, the rays which are stopped on the way are drawn
+            too, each up to where it meets the surface which stops it, on
+            layers of their own, ``rays_vignetted`` or
+            ``rays_vignetted_channel0`` and so on. With ``"sparse"``, the
+            rays at the edges of the whole grid of rays are then drawn as
+            well as those at the edges of the beam which passes.
+        """
+        self._to_dxf(
+            file=file,
+            unit=unit,
+            transformation=transformation,
+            length_axes=length_axes,
+            rays=rays,
+            vignetted=vignetted,
+        )
 
     def _write_to_dxf(
         self,

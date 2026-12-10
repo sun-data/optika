@@ -7,6 +7,7 @@ The building block of an optical system.
 from typing import Callable, TypeVar, Generic
 import abc
 import dataclasses
+import pathlib
 import numpy as np
 import numpy.typing as npt
 import matplotlib.axes
@@ -47,8 +48,16 @@ def _depth_substrate(
     thickness: u.Quantity | na.AbstractScalar,
 ) -> u.Quantity | na.AbstractScalar:
     """
-    The :math:`z` coordinate, in the coordinates of a sag, of the flat back of
-    the substrate holding it, which is `thickness` behind the vertex.
+    The :math:`z` coordinate, in the coordinates of a surface, of the flat back
+    of the substrate holding its sag.
+
+    The back is square to the :math:`z` axis of the surface, the axis of the
+    part, and `thickness` behind the point where the sag crosses that axis,
+    which is the middle of the part. For a sag which is not transformed with
+    respect to the surface, that point is its vertex. For an off-axis segment
+    of a parent surface, whose sag is transformed, the vertex of the sag is
+    the vertex of the parent, which can be well off the part, so the back is
+    placed by the part rather than by the sag.
 
     The substrate lies behind the optic, on the far side from the face the
     light meets, which is the side the normal of the sag points away from.
@@ -60,41 +69,33 @@ def _depth_substrate(
     sag
         The sag the substrate holds.
     thickness
-        The thickness of the substrate at the vertex of the sag.
+        The thickness of the substrate at the middle of the part.
     """
-    vertex = na.Cartesian3dVectorArray() * u.mm
-    if sag.transformation is not None:
-        vertex = sag.transformation(vertex)
-    normal = sag.normal(vertex)
-    return -np.sign(normal.z) * thickness
+    middle = optika.apertures._apertures._lift(
+        sag=sag,
+        position=na.Cartesian3dVectorArray() * u.mm,
+    )
+    normal = sag.normal(middle)
+    return middle.z - np.sign(normal.z) * thickness
 
 
 def _behind(
-    sag: optika.sags.AbstractSag,
     front: na.AbstractCartesian3dVectorArray,
     depth: u.Quantity | na.AbstractScalar,
 ) -> na.AbstractCartesian3dVectorArray:
     """
     The points on the back of a substrate behind points on its surface,
-    along the axis of the sag.
+    along the :math:`z` axis of the surface.
 
     Parameters
     ----------
-    sag
-        The sag the substrate holds.
     front
         Points on the surface, in the coordinates of the surface.
     depth
-        The :math:`z` coordinate of the back in the coordinates of the sag,
+        The :math:`z` coordinate of the back in the coordinates of the surface,
         as given by :func:`_depth_substrate`.
     """
-    transformation = sag.transformation
-    if transformation is not None:
-        front = transformation.inverse(front)
-    result = front.replace(z=na.broadcast_to(depth, na.shape(front.z)))
-    if transformation is not None:
-        result = transformation(result)
-    return result
+    return front.replace(z=na.broadcast_to(depth, na.shape(front.z)))
 
 
 @dataclasses.dataclass(eq=False, repr=False)
@@ -472,7 +473,7 @@ class AbstractSurface(
         # the back of the substrate. The front is left open, so what is seen
         # through it is the inside of the back face, and the apertures drawn on
         # the surface itself stay on top of it.
-        back = _behind(sag, lift(sag, aperture.wire().explicit), depth)
+        back = _behind(lift(sag, aperture.wire().explicit), depth)
         result["back"] = draw(back, fill=True)
 
         axis = "vertex"
@@ -495,7 +496,7 @@ class AbstractSurface(
             )
 
         front = lift(sag, vertices)
-        behind = _behind(sag, front, depth)
+        behind = _behind(front, depth)
 
         if solid:
             # the wall between the faces, a panel at a time so that each is
@@ -517,6 +518,48 @@ class AbstractSurface(
             result["edges"] = draw(np.stack([front, behind], axis="wire"))
 
         return result
+
+    def to_dxf(
+        self,
+        file: pathlib.Path,
+        unit: u.Unit,
+        transformation: None | na.transformations.AbstractTransformation = None,
+        length_axes: u.Quantity = 10 * u.mm,
+    ) -> None:
+        """
+        Write a drawing of this surface to a DXF file.
+
+        A DXF file cannot represent uncertainty, so if this surface has any
+        uncertain parameters, the drawing is of its nominal value.
+
+        The file's header records `unit`, so a CAD program can place the
+        drawing at its true size without being told the units.
+        The surface is drawn on layers named after it: its clear aperture on
+        ``<name>_clear``, its mechanical aperture on ``<name>_mechanical``,
+        the back of its substrate on ``<name>_substrate``, and the vertex of
+        its sag, with the sag's axes, on ``<name>_vertex``.
+        If the surface stands for several, such as the channels of an
+        instrument, each is drawn on its own layers, named after its index
+        along each logical axis, like ``<name>_channel0_clear``.
+
+        Parameters
+        ----------
+        file
+            The path of the DXF file to write.
+        unit
+            The length units to use for this file.
+        transformation
+            An additional transformation to apply to the coordinate system
+            before writing to the DXF file.
+        length_axes
+            The length of the axes drawn at the vertex of the sag.
+        """
+        self._to_dxf(
+            file=file,
+            unit=unit,
+            transformation=transformation,
+            length_axes=length_axes,
+        )
 
     def _write_to_dxf(
         self,
@@ -613,12 +656,17 @@ class AbstractSurface(
         """
         Draw the back of the substrate holding this surface.
 
-        The back is flat, perpendicular to the axis of the sag and `thickness`
-        behind its vertex, which is how a drawing gives the center thickness
-        of an optic. It is outlined by the aperture moved straight back from
+        The back is flat, perpendicular to the :math:`z` axis of this surface
+        and `thickness` behind the point where the sag crosses it, which is
+        how a drawing gives the center thickness of an optic. It is outlined by the aperture moved straight back from
         the surface, and joined to the surface by a line at each vertex of the
         aperture, so that the edge of the substrate can be extruded between
         the two faces in a CAD program.
+
+        An aperture without vertices, such as a circle, is not joined by any
+        lines, unlike in :meth:`plot`, which walls it from the samples of its
+        edge: a CAD program extrudes its closed outline on its own, and a line
+        at each of those samples would only crowd the drawing.
 
         Parameters
         ----------
@@ -630,7 +678,7 @@ class AbstractSurface(
             The transformation from the coordinates of this surface to those
             of the file.
         thickness
-            The thickness of the substrate at the vertex of the sag.
+            The thickness of the substrate at the middle of the part.
         aperture
             The outline of the substrate.
         layer
@@ -645,7 +693,7 @@ class AbstractSurface(
         def behind(
             front: na.AbstractCartesian3dVectorArray,
         ) -> na.AbstractCartesian3dVectorArray:
-            return _behind(sag, front, depth)
+            return _behind(front, depth)
 
         def place(
             a: na.AbstractCartesian3dVectorArray,

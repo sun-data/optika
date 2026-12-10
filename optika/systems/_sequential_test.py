@@ -171,7 +171,7 @@ class AbstractTestAbstractSequentialSystem(
         without_rays = test_mixins.dxf_entities(without_rays)
         sparse = test_mixins.dxf_entities(sparse)
 
-        def is_ray(e) -> bool:
+        def is_ray(e: tuple) -> bool:
             return e[1] == "rays" or e[1].startswith("rays_")
 
         rays_all = [e for e in with_rays if is_ray(e)]
@@ -217,7 +217,7 @@ class AbstractTestAbstractSequentialSystem(
         both = test_mixins.dxf_entities(both)
         sparse = test_mixins.dxf_entities(sparse)
 
-        def is_stopped(e) -> bool:
+        def is_stopped(e: tuple) -> bool:
             return e[1].startswith("rays_vignetted")
 
         # the rays which pass, and the surfaces, are drawn as they were
@@ -1415,6 +1415,104 @@ def test_to_dxf_rays_channels(tmp_path):
 def test_to_dxf_rays_invalid(tmp_path):
     with pytest.raises(ValueError, match="`rays` must be"):
         _system_newtonian.to_dxf(tmp_path / "rays.dxf", unit=u.mm, rays="all")
+
+
+def test_to_dxf_options_misspelled(tmp_path):
+    """
+    An option of the drawing which is misspelled, or which the object does
+    not take, is an error rather than being dropped without a word.
+    """
+    file = tmp_path / "system.dxf"
+    with pytest.raises(TypeError, match="ray"):
+        _system_newtonian.to_dxf(file, unit=u.mm, ray="sparse")
+    surface = _system_newtonian.surfaces[0]
+    with pytest.raises(TypeError, match="rays"):
+        surface.to_dxf(file, unit=u.mm, rays=False)
+    with pytest.raises(TypeError, match="length_axes"):
+        surface.aperture.to_dxf(file, unit=u.mm, length_axes=1 * u.mm)
+
+    # the options it does take are drawn
+    _system_newtonian.to_dxf(file, unit=u.mm, length_axes=1 * u.mm, rays=False)
+    surface.to_dxf(file, unit=u.mm, length_axes=1 * u.mm)
+
+
+def test_to_dxf_rays_channel_dark(tmp_path):
+    """
+    A channel no ray passes through has no rays picked, and is drawn with
+    the rest.
+    """
+    primary, *rest = _system_newtonian.surfaces
+    # the primary of the second channel is covered, so no light reaches it
+    inverted = na.ScalarArray(np.array([False, True]), axes="channel")
+    primary = primary.replace(aperture=primary.aperture.replace(inverted=inverted))
+    system = dataclasses.replace(_system_newtonian, surfaces=[primary, *rest])
+    rays = system.raytrace(efficiency=False).outputs
+    where = optika.systems._sequential._where_rays_sparse(system, rays)
+    assert np.any(where[dict(channel=0)])
+    assert not np.any(where[dict(channel=1)])
+
+    file = tmp_path / "rays.dxf"
+    system.to_dxf(file, unit=u.mm, rays="sparse")
+    layers = {e[1] for e in test_mixins.dxf_entities(file)}
+    assert "rays_channel0" in layers
+    assert "rays_channel1" not in layers
+
+
+def test_to_dxf_surfaces_same_name(tmp_path):
+    """
+    Surfaces with the same name are told apart by their place in the
+    system, so each has layers of its own.
+    """
+    surfaces = [s.replace(name="mirror") for s in _system_newtonian.surfaces]
+    system = dataclasses.replace(_system_newtonian, surfaces=surfaces)
+    file = tmp_path / "system.dxf"
+    system.to_dxf(file, unit=u.mm, rays=False)
+    layers = {e[1] for e in test_mixins.dxf_entities(file)}
+    assert {"mirror_1_vertex", "mirror_2_vertex"} <= layers
+
+
+def test_ray_vectors_to_dxf_layer(tmp_path):
+    """The rays of a system can all be drawn on a single layer, given by name."""
+    rays = _system_newtonian.raytrace(efficiency=False).outputs
+    doc = ezdxf.new(dxfversion="R2010")
+    rays._write_to_dxf(
+        dxf=doc.modelspace(),
+        unit=u.mm,
+        axis=_system_newtonian.axis_surface,
+        layer="beam",
+    )
+    layers = {e.dxf.layer for e in doc.modelspace()}
+    assert layers == {"beam"}
+
+
+def test_where_rays_sparse_axis_field():
+    """
+    An axis the field grid varies along, but which the system does not
+    declare as one of its field axes, is kept apart as the rest of the system
+    keeps it, so the rays picked at each index along it are those which would
+    be picked if the system were traced at that index alone.
+    """
+    grid = _system_newtonian.grid_input
+    scale = na.linspace(0.5, 1, axis="scale", num=2)
+
+    def system(field: na.AbstractCartesian2dVectorArray):
+        return dataclasses.replace(
+            _system_newtonian,
+            grid_input=dataclasses.replace(grid, field=field),
+            axis_field=("field_x", "field_y"),
+            axis_pupil=("pupil_x", "pupil_y"),
+        )
+
+    def where(system: optika.systems.SequentialSystem) -> na.ScalarArray:
+        rays = system.raytrace(efficiency=False).outputs
+        return optika.systems._sequential._where_rays_sparse(system, rays)
+
+    result = where(system(grid.field * scale))
+    assert "scale" in result.shape
+    for i in range(result.shape["scale"]):
+        alone = where(system(grid.field * scale[dict(scale=i)]))
+        assert np.any(alone)
+        assert np.all(result[dict(scale=i)] == alone)
 
 
 def test_transformation_moves_optics_not_object():

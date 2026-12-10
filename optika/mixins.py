@@ -13,6 +13,7 @@ from astropy.units import imperial
 import named_arrays as na
 import re
 import ezdxf
+import ezdxf.enums
 import ezdxf.layouts
 
 __all__ = [
@@ -318,19 +319,33 @@ class Rollable(
 
 
 _DXF_UNITS = {
-    imperial.inch: 1,
-    imperial.ft: 2,
-    imperial.mi: 3,
-    u.mm: 4,
-    u.cm: 5,
-    u.m: 6,
-    u.km: 7,
-    imperial.yd: 10,
-    u.nm: 12,
-    u.um: 13,
-    u.dm: 14,
+    imperial.inch: ezdxf.enums.InsertUnits.Inches,
+    imperial.ft: ezdxf.enums.InsertUnits.Feet,
+    imperial.mi: ezdxf.enums.InsertUnits.Miles,
+    u.mm: ezdxf.enums.InsertUnits.Millimeters,
+    u.cm: ezdxf.enums.InsertUnits.Centimeters,
+    u.m: ezdxf.enums.InsertUnits.Meters,
+    u.km: ezdxf.enums.InsertUnits.Kilometers,
+    imperial.mil: ezdxf.enums.InsertUnits.Mils,
+    imperial.yd: ezdxf.enums.InsertUnits.Yards,
+    u.AA: ezdxf.enums.InsertUnits.Angstroms,
+    u.nm: ezdxf.enums.InsertUnits.Nanometers,
+    u.um: ezdxf.enums.InsertUnits.Microns,
+    u.dm: ezdxf.enums.InsertUnits.Decimeters,
+    u.dam: ezdxf.enums.InsertUnits.Decameters,
+    u.hm: ezdxf.enums.InsertUnits.Hectometers,
+    u.Gm: ezdxf.enums.InsertUnits.Gigameters,
+    u.AU: ezdxf.enums.InsertUnits.AstronomicalUnits,
+    u.lyr: ezdxf.enums.InsertUnits.Lightyears,
+    u.pc: ezdxf.enums.InsertUnits.Parsecs,
 }
-"""The codes of the ``$INSUNITS`` header variable for each length unit."""
+"""
+The codes of the ``$INSUNITS`` header variable for each length unit.
+
+The codes are those of :class:`ezdxf.enums.InsertUnits`. Only microinches and
+the U.S. survey units, which :mod:`astropy.units` does not have, are left
+out.
+"""
 
 
 def _dxf_units(unit: u.UnitBase) -> int:
@@ -341,8 +356,8 @@ def _dxf_units(unit: u.UnitBase) -> int:
     """
     for key, code in _DXF_UNITS.items():
         if unit == key:
-            return code
-    return 0
+            return int(code)
+    return int(ezdxf.enums.InsertUnits.Unitless)
 
 
 def _dxf_layer(
@@ -436,9 +451,7 @@ class DxfWritable(abc.ABC):
         file: pathlib.Path,
         unit: u.Unit,
         transformation: None | na.transformations.AbstractTransformation = None,
-        length_axes: u.Quantity = 10 * u.mm,
-        **kwargs,
-    ):
+    ) -> None:
         """
         Write a drawing of this object to a DXF file.
 
@@ -447,15 +460,6 @@ class DxfWritable(abc.ABC):
 
         The file's header records `unit`, so a CAD program can place the
         drawing at its true size without being told the units.
-        Each surface is drawn on its own layers, named after the surface:
-        its clear aperture on ``<name>_clear``, its mechanical aperture on
-        ``<name>_mechanical``, the back of its substrate on
-        ``<name>_substrate``, and the vertex of its sag, with the sag's axes,
-        on ``<name>_vertex``. Rays are drawn on ``rays``.
-        If a surface stands for several, such as the channels of an
-        instrument, each is drawn on its own layers, named after its index
-        along each logical axis, like ``<name>_channel0_clear``, and so are
-        the rays through each, like ``rays_channel0``.
 
         Parameters
         ----------
@@ -466,24 +470,35 @@ class DxfWritable(abc.ABC):
         transformation
             An additional transformation to apply to the coordinate system
             before writing to the DXF file.
-        length_axes
-            The length of the axes drawn at the vertex of each surface.
+        """
+        self._to_dxf(file=file, unit=unit, transformation=transformation)
+
+    def _to_dxf(
+        self,
+        file: pathlib.Path,
+        unit: u.Unit,
+        transformation: None | na.transformations.AbstractTransformation = None,
+        **kwargs,
+    ) -> None:
+        """
+        Write a drawing of this object to a DXF file, with the options of the
+        drawing which only some objects take.
+
+        Each object which takes options declares them in its own
+        :meth:`to_dxf`, so that an option it does not take, or a misspelled
+        one, is an error rather than being dropped without a word.
+
+        Parameters
+        ----------
+        file
+            The path of the DXF file to write.
+        unit
+            The length units to use for this file.
+        transformation
+            An additional transformation to apply to the coordinate system
+            before writing to the DXF file.
         kwargs
-            Additional keyword arguments passed to the drawing of this object.
-            A sequential system takes ``rays``: :obj:`True` (the default)
-            draws every ray which passes the system, :obj:`False` leaves the
-            rays out, and ``"sparse"`` draws just enough of them to show the
-            path of the beam. At each wavelength, and through each channel,
-            those are the rays through the middle and the four edges of the
-            field of view, each at the middle of the beam and at eight points
-            around its edge, which is few enough for a CAD program to handle
-            in a model of the mounts. It also takes ``vignetted``: if
-            :obj:`True`, the rays which are stopped on the way are drawn too,
-            each up to where it meets the surface which stops it, on layers of
-            their own, ``rays_vignetted`` or ``rays_vignetted_channel0`` and
-            so on. With ``"sparse"``, the rays at the edges of the whole grid
-            of rays are then drawn as well as those at the edges of the beam
-            which passes.
+            The options of the drawing, passed to :meth:`_write_to_dxf`.
         """
         # The nominal value is taken before anything is computed, rather than
         # from the results, so that quantities like the rays of a system are
@@ -496,7 +511,6 @@ class DxfWritable(abc.ABC):
             dxf=doc.modelspace(),
             unit=unit,
             transformation=na.nominal(transformation),
-            length_axes=length_axes,
             **kwargs,
         )
 

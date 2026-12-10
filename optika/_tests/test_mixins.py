@@ -289,12 +289,6 @@ class AbstractTestDxfWritable(
 ):
 
     @pytest.mark.parametrize(
-        argnames="file",
-        argvalues=[
-            pathlib.Path("test_dwg.dxf"),
-        ],
-    )
-    @pytest.mark.parametrize(
         argnames="unit",
         argvalues=[
             u.mm,
@@ -310,10 +304,13 @@ class AbstractTestDxfWritable(
     def test_to_dxf(
         self,
         a: optika.mixins.DxfWritable,
-        file: pathlib.Path,
         unit: u.Unit,
         transformation: None | na.transformations.AbstractTransformation,
+        tmp_path: pathlib.Path,
     ):
+        # a file of its own, so that tests run at once do not write over
+        # each other
+        file = tmp_path / "test_dwg.dxf"
         a.to_dxf(
             file=file,
             unit=unit,
