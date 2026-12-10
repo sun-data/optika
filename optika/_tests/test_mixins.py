@@ -7,6 +7,7 @@ import matplotlib.axes
 import matplotlib.pyplot as plt
 import astropy.units as u
 import named_arrays as na
+import ezdxf
 import optika
 
 transformation_parameterization = [
@@ -259,16 +260,34 @@ class TestRollable(
     pass
 
 
+def dxf_entities(file: pathlib.Path) -> list[tuple]:
+    """
+    The entities drawn in a DXF file, each as its type, layer, color and
+    coordinates.
+
+    The bytes of two files drawing the same entities can still differ, since
+    a DXF file records when it was written.
+    """
+    result = []
+    for entity in ezdxf.readfile(file).modelspace():
+        kind = entity.dxftype()
+        if kind == "POLYLINE":
+            points = [tuple(v) for v in entity.points()]
+            points.append(entity.is_closed)
+        elif kind == "LINE":
+            points = [tuple(entity.dxf.start), tuple(entity.dxf.end)]
+        elif kind == "POINT":
+            points = [tuple(entity.dxf.location)]
+        else:  # pragma: nocover
+            points = []
+        result.append((kind, entity.dxf.layer, entity.dxf.color, points))
+    return result
+
+
 class AbstractTestDxfWritable(
     abc.ABC,
 ):
 
-    @pytest.mark.parametrize(
-        argnames="file",
-        argvalues=[
-            pathlib.Path("test_dwg.dxf"),
-        ],
-    )
     @pytest.mark.parametrize(
         argnames="unit",
         argvalues=[
@@ -285,10 +304,13 @@ class AbstractTestDxfWritable(
     def test_to_dxf(
         self,
         a: optika.mixins.DxfWritable,
-        file: pathlib.Path,
         unit: u.Unit,
         transformation: None | na.transformations.AbstractTransformation,
+        tmp_path: pathlib.Path,
     ):
+        # a file of its own, so that tests run at once do not write over
+        # each other
+        file = tmp_path / "test_dwg.dxf"
         a.to_dxf(
             file=file,
             unit=unit,
@@ -299,6 +321,11 @@ class AbstractTestDxfWritable(
 
         assert file.stat().st_size > 0
 
+        doc = ezdxf.readfile(file)
+        assert doc.units == optika.mixins._dxf_units(unit)
+        for entity in doc.modelspace():
+            assert entity.dxf.layer in doc.layers
+
         # A DXF file cannot represent uncertainty, so an object is drawn
         # exactly like its nominal value.
         file_nominal = file.with_stem(f"{file.stem}_nominal")
@@ -307,7 +334,7 @@ class AbstractTestDxfWritable(
             unit=unit,
             transformation=na.nominal(transformation),
         )
-        assert file.read_bytes() == file_nominal.read_bytes()
+        assert dxf_entities(file) == dxf_entities(file_nominal)
 
         file.unlink()
         file_nominal.unlink()

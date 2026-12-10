@@ -1,12 +1,12 @@
 from __future__ import annotations
 from typing import TypeVar, Generic
-from collections.abc import Sequence
+from collections.abc import Sequence, Callable
 import abc
 import dataclasses
 import numpy as np
 import astropy.units as u
 import named_arrays as na
-from ezdxf.addons.r12writer import R12FastStreamWriter
+import ezdxf.layouts
 from .. import mixins
 
 __all__ = [
@@ -222,12 +222,48 @@ class AbstractRayVectorArray(
 
     def _write_to_dxf(
         self,
-        dxf: R12FastStreamWriter,
+        dxf: ezdxf.layouts.Modelspace,
         unit: u.Unit,
         transformation: None | na.transformations.AbstractTransformation = None,
         axis: None | str = None,
+        layer: str | Callable[[dict[str, int]], str] = "rays",
+        where: None | na.AbstractScalar = None,
+        vignetted: bool = False,
+        layer_vignetted: str | Callable[[dict[str, int]], str] = "rays_vignetted",
         **kwargs,
     ) -> None:
+        """
+        Draw the path of each ray which passes the whole system as a
+        polyline, and optionally the path of each ray which is stopped on the
+        way, up to the surface which stops it.
+
+        Parameters
+        ----------
+        dxf
+            The model space of the open DXF file.
+        unit
+            The length units to use for this file.
+        transformation
+            An additional transformation to apply to the rays.
+        axis
+            The logical axis along which each ray visits the surfaces.
+        layer
+            The layer to draw on, or a function giving the layer of the ray at
+            each index.
+        where
+            Which of the rays to draw.
+            If :obj:`None` (the default), every ray which passes the whole
+            system is drawn, and every ray which is stopped if `vignetted`.
+        vignetted
+            Whether to draw the rays which are stopped on the way through the
+            system too, each up to and including where it meets the surface
+            which stops it.
+        layer_vignetted
+            The layer to draw the stopped rays on, or a function giving the
+            layer of the stopped ray at each index, like `layer`.
+        kwargs
+            Unused.
+        """
 
         if axis is None:  # pragma: nocover
             raise ValueError("`axis` cannot be None.")
@@ -238,37 +274,68 @@ class AbstractRayVectorArray(
             transformation=transformation,
         )
 
-        mask = self.unvignetted[{axis: ~0}]
-
         position = self.position
-
-        position = position[mask]
 
         if transformation is not None:
             position = transformation(position)
 
-        position = position.broadcasted
+        unvignetted = self.unvignetted
+        shape = na.broadcast_shapes(na.shape(position), na.shape(unvignetted))
+        if where is not None:
+            shape = na.broadcast_shapes(shape, na.shape(where))
+        shape_ray = {a: n for a, n in shape.items() if a != axis}
+        axes = tuple(shape_ray) + (axis,)
+        num_surface = shape[axis]
 
-        x = na.as_named_array(position.x)
-        y = na.as_named_array(position.y)
-        z = na.as_named_array(position.z)
+        # Whether each ray is still going after each surface, so the first
+        # surface after which it is not is the surface which stopped it.
+        unvignetted = na.as_named_array(unvignetted).broadcast_to(shape)
+        unvignetted = np.asarray(unvignetted.ndarray_aligned(axes), dtype=bool)
+        unvignetted = unvignetted.reshape(-1, num_surface)
+        passes = unvignetted[:, ~0]
+        stop = np.argmin(unvignetted, axis=~0)
 
-        for index in x.ndindex(axis_ignored=axis):
+        if where is None:
+            where = True
+        where = na.as_named_array(where).broadcast_to(shape_ray).ndarray
+        where = np.asarray(where, dtype=bool).reshape(-1)
 
-            vertices = np.stack(
-                arrays=[
-                    x[index].ndarray,
-                    y[index].ndarray,
-                    z[index].ndarray,
-                ],
-                axis=~0,
+        vertices = np.stack(
+            arrays=[
+                na.as_named_array(c).broadcast_to(shape).ndarray_aligned(axes)
+                for c in (position.x, position.y, position.z)
+            ],
+            axis=~0,
+        )
+        vertices = vertices.to_value(unit).reshape(-1, num_surface, 3)
+
+        # The layer of every ray is looked up from its index, and each
+        # distinct layer is added to the file only once. The rays which pass
+        # are drawn in red, and the rays which are stopped in gray.
+        layers = dict()
+
+        def draw(i: int, points: np.ndarray, layer_i, color: int) -> None:
+            if isinstance(layer_i, str):
+                name = layer_i
+            else:
+                index = np.unravel_index(i, tuple(shape_ray.values()))
+                name = layer_i(dict(zip(shape_ray, (int(j) for j in index))))
+            if name not in layers:
+                layers[name] = mixins._dxf_layer(dxf, name, color=color)
+            dxf.add_polyline3d(
+                points=points,
+                dxfattribs=dict(layer=layers[name]),
             )
 
-            vertices = vertices.to_value(unit)
+        for i in np.flatnonzero(where & passes):
+            draw(i, vertices[i], layer, color=1)
 
-            dxf.add_polyline(
-                vertices=vertices,
-            )
+        if vignetted:
+            for i in np.flatnonzero(where & ~passes):
+                points = vertices[i, : stop[i] + 1]
+                points = points[np.isfinite(points).all(~0)]
+                if len(points) > 1:
+                    draw(i, points, layer_vignetted, color=8)
 
 
 @dataclasses.dataclass(eq=False, repr=False)
