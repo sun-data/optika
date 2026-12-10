@@ -1411,6 +1411,40 @@ def _electrons_measured_numba(  # pragma: nocover
                                 w_k = math.sqrt(w_k * w_k + variance_d / z_ff**2)
                             sigma_x[k] = w_k * scale_x
                             sigma_y[k] = w_k * scale_y
+                        sx = sigma_x
+                        sy = sigma_y
+                        wt = weight_transit
+                        rc = reach_transit
+                        spread = True
+                    else:
+                        # the width of the charge cloud at this depth, as in
+                        # `optika.sensors.diffusion.JanesickDiffusionModel.width`
+                        w_ff = 0.0
+                        if z_ij < z_ff:
+                            w_ff = w_backsurface * math.sqrt(1 - z_ij / z_ff)
+                        w_d = 0.0
+                        if w_depletion > 0:
+                            g = 1.0
+                            if z_d > 0:
+                                g = min(max((z_substrate - z_ij) / z_d, 0.0), 1.0)
+                            w_d = w_depletion * math.sqrt(g)
+                        w = math.hypot(w_ff, w_d)
+
+                        # a pixel of zero width along an axis turns off the
+                        # spread along that axis, as in
+                        # `optika.sensors.diffusion.AbstractDiffusionModel.kernel`
+                        sigma_x_one[0] = w / wp_x if wp_x > 0 else 0.0
+                        sigma_y_one[0] = w / wp_y if wp_y > 0 else 0.0
+                        sx = sigma_x_one
+                        sy = sigma_y_one
+                        wt = weight_one
+                        rc = reach_one
+                        spread = sigma_x_one[0] > 0 or sigma_y_one[0] > 0
+
+                    # both models share this one call, since Numba inlines
+                    # the body of `_diffuse_electrons` at every call site,
+                    # and a second copy makes the kernel much slower to compile
+                    if spread:
                         _diffuse_electrons(
                             result=result,
                             i=i,
@@ -1419,50 +1453,10 @@ def _electrons_measured_numba(  # pragma: nocover
                             m=m_ij,
                             u=u,
                             v=v,
-                            sigma_x=sigma_x,
-                            sigma_y=sigma_y,
-                            weight=weight_transit,
-                            reach=reach_transit,
-                            num_x=num_x,
-                            num_y=num_y,
-                            wrap=wrap,
-                            factor_multinomial=factor_multinomial,
-                            scratch=scratch,
-                        )
-                        continue
-
-                    # the width of the charge cloud at this depth, as in
-                    # `optika.sensors.diffusion.JanesickDiffusionModel.width`
-                    w_ff = 0.0
-                    if z_ij < z_ff:
-                        w_ff = w_backsurface * math.sqrt(1 - z_ij / z_ff)
-                    w_d = 0.0
-                    if w_depletion > 0:
-                        g = 1.0
-                        if z_d > 0:
-                            g = min(max((z_substrate - z_ij) / z_d, 0.0), 1.0)
-                        w_d = w_depletion * math.sqrt(g)
-                    w = math.hypot(w_ff, w_d)
-
-                    # a pixel of zero width along an axis turns off the
-                    # spread along that axis, as in
-                    # `optika.sensors.diffusion.AbstractDiffusionModel.kernel`
-                    sigma_x_one[0] = w / wp_x if wp_x > 0 else 0.0
-                    sigma_y_one[0] = w / wp_y if wp_y > 0 else 0.0
-
-                    if sigma_x_one[0] > 0 or sigma_y_one[0] > 0:
-                        _diffuse_electrons(
-                            result=result,
-                            i=i,
-                            x=x,
-                            y=y,
-                            m=m_ij,
-                            u=u,
-                            v=v,
-                            sigma_x=sigma_x_one,
-                            sigma_y=sigma_y_one,
-                            weight=weight_one,
-                            reach=reach_one,
+                            sigma_x=sx,
+                            sigma_y=sy,
+                            weight=wt,
+                            reach=rc,
                             num_x=num_x,
                             num_y=num_y,
                             wrap=wrap,
