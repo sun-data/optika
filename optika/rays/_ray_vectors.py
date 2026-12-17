@@ -314,7 +314,12 @@ class AbstractRayVectorArray(
         # are drawn in red, and the rays which are stopped in gray.
         layers = dict()
 
-        def draw(i: int, points: np.ndarray, layer_i, color: int) -> None:
+        def draw(
+            i: int,
+            points: np.ndarray,
+            layer_i: str | Callable[[dict[str, int]], str],
+            color: int,
+        ) -> None:
             if isinstance(layer_i, str):
                 name = layer_i
             else:

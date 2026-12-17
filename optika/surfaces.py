@@ -658,10 +658,10 @@ class AbstractSurface(
 
         The back is flat, perpendicular to the :math:`z` axis of this surface
         and `thickness` behind the point where the sag crosses it, which is
-        how a drawing gives the center thickness of an optic. It is outlined by the aperture moved straight back from
-        the surface, and joined to the surface by a line at each vertex of the
-        aperture, so that the edge of the substrate can be extruded between
-        the two faces in a CAD program.
+        how a drawing gives the center thickness of an optic. It is outlined by
+        the aperture moved straight back from the surface, and joined to the
+        surface by a line at each vertex of the aperture, so that the edge of the
+        substrate can be extruded between the two faces in a CAD program.
 
         An aperture without vertices, such as a circle, is not joined by any
         lines, unlike in :meth:`plot`, which walls it from the samples of its
