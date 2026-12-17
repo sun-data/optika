@@ -2,6 +2,7 @@ from typing import Callable
 import warnings
 import pytest
 import numpy as np
+import numba
 import astropy.units as u
 import named_arrays as na
 import optika
@@ -542,6 +543,17 @@ def test_electrons_measured_zero_pixels() -> None:
 
     result = _ramanathan_2020.electrons_measured(**kwargs)
     assert result.shape == photons.shape
+
+
+def test_table_transit() -> None:
+    """
+    The placeholder table has the same Numba type as the table of the slab
+    model, so every model of diffusion shares one compiled Monte Carlo kernel.
+    """
+    models = optika.sensors.diffusion._models
+    slab = _ramanathan_2020._table_transit(models._monte_carlo_slab)
+    gaussian = _ramanathan_2020._table_transit(models._monte_carlo_gaussian)
+    assert numba.typeof(gaussian) == numba.typeof(slab)
 
 
 @pytest.mark.parametrize(

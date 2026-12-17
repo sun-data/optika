@@ -682,13 +682,7 @@ def electrons_measured(
         width_pixel = 0 * u.um
         kind_diffusion = _monte_carlo_gaussian
 
-    # the table of the widths, the weights and the reaches of the mixture of
-    # Gaussians the charge created in the field-free region spreads with,
-    # if the model has one
-    if kind_diffusion == _monte_carlo_slab:
-        table_transit = _slab._table()
-    else:
-        table_transit = np.zeros((2, 3, 1))
+    table_transit = _table_transit(kind_diffusion)
 
     if shape_random is None:
         shape_random = dict()
@@ -730,6 +724,28 @@ def electrons_measured(
         )
 
     return _electrons_measured(**arrays, **options)
+
+
+def _table_transit(kind_diffusion: int) -> np.ndarray:
+    """
+    The table of the widths, the weights and the reaches of the mixture of
+    Gaussians the charge created in the field-free region spreads with,
+    or a placeholder if the model of diffusion has no table.
+
+    The placeholder is read-only like the table of the slab model,
+    so that Numba compiles one specialization of
+    :func:`_electrons_measured_numba` for every model of diffusion.
+
+    Parameters
+    ----------
+    kind_diffusion
+        The kind of the model of diffusion in the Monte Carlo kernel.
+    """
+    if kind_diffusion == _monte_carlo_slab:
+        return _slab._table()
+    result = np.zeros((2, 3, 1))
+    result.flags.writeable = False
+    return result
 
 
 def _electrons_measured(

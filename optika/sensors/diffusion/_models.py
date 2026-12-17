@@ -217,8 +217,10 @@ def _sum_product(
 
     a = na.broadcast_to(a, shared | {axis: num} | only_a).ndarray
     b = na.broadcast_to(b, shared | {axis: num} | only_b).ndarray
-    a = a.reshape(a.shape[: len(shared) + 1] + (-1,))
-    b = b.reshape(b.shape[: len(shared) + 1] + (-1,))
+    # the sizes of the trailing axes are given explicitly,
+    # since numpy can't infer them when any axis is empty
+    a = a.reshape(a.shape[: len(shared) + 1] + (math.prod(only_a.values()),))
+    b = b.reshape(b.shape[: len(shared) + 1] + (math.prod(only_b.values()),))
 
     result = np.einsum("...ki,...kj->...ij", a, b)
     result = result.reshape(

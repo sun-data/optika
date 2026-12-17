@@ -232,6 +232,16 @@ class AbstractTestAbstractDiffusionModel(
             with pytest.raises(ValueError, match="odd"):
                 a.kernel(depth, s, width_pixel, "x", "y", num=invalid)
 
+    def test_kernel_empty(
+        self,
+        a: optika.sensors.diffusion.AbstractDiffusionModel,
+    ) -> None:
+        """An empty array of depths gives an empty kernel."""
+        depth = na.ScalarArray(np.zeros(0), axes="depth") * u.um
+        result = a.kernel(depth, _thickness_substrate, 15 * u.um, "x", "y", num=3)
+        assert result.outputs.shape["depth"] == 0
+        assert result.outputs.shape["x"] == result.outputs.shape["y"] == 3
+
     def test_kernel_limit(
         self,
         a: optika.sensors.diffusion.AbstractDiffusionModel,
