@@ -21,6 +21,7 @@ dependencies = [
     "pymupdf",
     "joblib",
     "ezdxf",
+    "shapely~=2.1",
 ]
 dynamic = ["version"]
 

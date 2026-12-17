@@ -2998,6 +2998,146 @@ def test_beam_footprint_at_other_wavelengths() -> None:
     assert np.max(np.abs(shift)) > 1 * u.mm
 
 
+def test_beam_section_on_a_flat_surface_is_the_footprint() -> None:
+    """
+    In the plane of a flat surface, the section of the legs on either side of
+    it is the footprint of the beam on that surface, at every wavelength.
+
+    The systems are moved rigidly first, so that a section left in the frame
+    of the system, rather than in that of the plane, is caught.
+    """
+    kwargs = dict(samples_field_stop=21, samples_pupil_stop=21)
+    wavelength = na.linspace(500, 600, axis="_wavelength", num=2) * u.nm
+    for system, index, legs in [
+        (_system_newtonian, 2, (1, 2)),
+        (_system_grazing, 3, (2,)),
+    ]:
+        system = _moved_rigidly(system, _motion_rigid)
+        footprint = system.beam_footprint(index, wavelength=wavelength, **kwargs)
+        section = system.beam_section(
+            transformation=system.surfaces_all[index].transformation,
+            wavelength=wavelength,
+            **kwargs,
+        )
+        assert isinstance(section, optika.apertures.PolygonalAperture)
+        for leg in legs:
+            assert np.allclose(
+                _support(
+                    points=section.vertices.xy[{system.axis_surface: leg}],
+                    axis="vertex",
+                ),
+                _support(footprint.vertices.xy, axis="vertex"),
+                rtol=0,
+                atol=1e-6 * u.mm,
+            )
+
+
+@pytest.mark.parametrize(
+    argnames="system,z,crosses",
+    argvalues=[
+        # between the pupil stop and the sensor, where the light entering the
+        # telescope passes too
+        (_system_newtonian, 100 * u.mm, [True, False, True]),
+        # upstream of every surface, where light from infinity comes from
+        (_system_newtonian, -1000 * u.mm, [True, False, False]),
+        # behind the primary mirror, where no light goes
+        (_system_newtonian, 1000 * u.mm, [False, False, False]),
+        # between the object and the mirror, with the object nearer than
+        # the sensor
+        (_system_rotated_object, -100 * u.mm, [True, True]),
+        # upstream of the object, where no light comes from since it is not
+        # at infinity
+        (_system_rotated_object, 50 * u.mm, [False, True]),
+    ],
+)
+def test_beam_section_holds_the_rays_crossing_the_plane(
+    system: optika.systems.AbstractSequentialSystem,
+    z: u.Quantity,
+    crosses: list[bool],
+) -> None:
+    """
+    The section of each leg which crosses a tilted plane holds every ray on
+    that leg, found here by interpolating between the surfaces at either end,
+    and reaches little farther than they do.
+    """
+    samples = 21
+    plane = na.transformations.TransformationList(
+        [
+            na.transformations.Cartesian3dRotationY(10 * u.deg),
+            na.transformations.Cartesian3dTranslation(z=z),
+        ]
+    )
+    rays = system.raytrace(
+        field=_grid_vertices("field", 6),
+        pupil=_grid_vertices("pupil", 30),
+        efficiency=False,
+    ).outputs
+    unvignetted = rays.unvignetted[{system.axis_surface: ~0}]
+
+    section = system.beam_section(
+        transformation=plane,
+        samples_field_stop=samples,
+        samples_pupil_stop=samples,
+    )
+    vertices = section.vertices
+    assert na.shape(vertices)[system.axis_surface] == len(crosses)
+
+    for leg, is_crossed in enumerate(crosses):
+        outline = vertices[{system.axis_surface: leg}]
+        assert np.all(np.isfinite(outline.x) == is_crossed)
+        if not is_crossed:
+            continue
+        a = plane.inverse(rays.position[{system.axis_surface: leg}])
+        b = plane.inverse(rays.position[{system.axis_surface: leg + 1}])
+        crossing = a + (b - a) * (a.z / (a.z - b.z))
+        assert np.allclose(crossing.z, 0 * u.mm, atol=1e-9 * u.mm)
+        reach = _support(
+            points=crossing.xy,
+            axis=("field_x", "field_y", "pupil_x", "pupil_y"),
+            where=unvignetted,
+        )
+        reach_outline = _support(outline.xy, axis="vertex")
+        size = np.maximum(outline.x.ptp("vertex"), outline.y.ptp("vertex"))
+        assert np.all(reach <= reach_outline + _sagitta(samples) * size)
+        assert np.all(reach_outline <= reach + 0.1 * size)
+
+
+def test_beam_section_ignores_a_leg_against_the_light() -> None:
+    """
+    A surface placed upstream of the one before it is reached by extending the
+    rays backward, where there is no light which the legs on either side do
+    not already have.
+    """
+
+    def flat(z: u.Quantity) -> optika.surfaces.Surface:
+        """An empty surface at the given position along the optic axis."""
+        return optika.surfaces.Surface(
+            transformation=na.transformations.Cartesian3dTranslation(z=z),
+        )
+
+    system = dataclasses.replace(
+        _system_newtonian,
+        surfaces=[
+            flat(300 * u.mm),
+            flat(100 * u.mm),
+            *_system_newtonian.surfaces,
+        ],
+    )
+    section = system.beam_section(
+        transformation=na.transformations.Cartesian3dTranslation(z=200 * u.mm),
+        samples_field_stop=21,
+        samples_pupil_stop=21,
+    )
+    crosses = np.isfinite(section.vertices.x).all("vertex")
+    assert np.all(
+        crosses
+        == na.ScalarArray(
+            ndarray=np.array([True, False, True, False, True]),
+            axes=system.axis_surface,
+        )
+    )
+
+
 def _pupil_shared_box(
     a: optika.systems.AbstractSequentialSystem,
     grid: optika.vectors.ObjectVectorArray,
