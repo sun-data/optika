@@ -1,6 +1,7 @@
 import abc
 import dataclasses
 import functools
+from typing import Callable
 import numpy as np
 import numpy.typing as npt
 import matplotlib.axes
@@ -10,7 +11,35 @@ import matplotlib.pyplot as plt
 import astropy.units as u
 import named_arrays as na
 import optika
-from ezdxf.addons.r12writer import R12FastStreamWriter
+import ezdxf.layouts
+
+
+def _lift(
+    sag: optika.sags.AbstractSag,
+    position: na.AbstractCartesian3dVectorArray,
+) -> na.Cartesian3dVectorArray:
+    """
+    Move points along the :math:`z` axis of a surface onto its sag.
+
+    Calling a sag gives its height in the sag's own coordinate system, so
+    using that height as the :math:`z` coordinate in the surface's coordinate
+    system is only right if the sag is not pistoned or tilted with respect to
+    the surface. Intercepting a ray travelling along :math:`z` finds the point
+    on the sag in the surface's coordinates whatever the sag's transformation.
+
+    Parameters
+    ----------
+    sag
+        The sag to lift the points onto.
+    position
+        The points to lift. The :math:`z` coordinate is ignored.
+    """
+    rays = optika.rays.RayVectorArray(
+        position=position.replace(z=0 * position.z),
+        direction=na.Cartesian3dVectorArray(0, 0, 1),
+    )
+    return sag.intercept(rays).position
+
 
 __all__ = [
     "AbstractAperture",
@@ -432,7 +461,7 @@ class AbstractAperture(
             return None
 
         if sag is not None:
-            wire.z = sag(wire)
+            wire = _lift(sag, wire)
 
         if unit is not None:
             wire = wire.to(unit)
@@ -470,10 +499,11 @@ class AbstractAperture(
 
     def _write_to_dxf(
         self,
-        dxf: R12FastStreamWriter,
+        dxf: ezdxf.layouts.Modelspace,
         unit: u.Unit,
         transformation: None | na.transformations.AbstractTransformation = None,
         sag: None | optika.sags.AbstractSag = None,
+        layer: str | Callable[[dict[str, int]], str] = "0",
         **kwargs,
     ) -> None:
 
@@ -492,33 +522,19 @@ class AbstractAperture(
             return
 
         if sag is not None:
-            wire.z = sag(wire)
+            wire = _lift(sag, wire)
 
         if transformation is not None:
             wire = transformation(wire)
 
-        wire = wire.broadcasted
-
-        x = na.as_named_array(wire.x)
-        y = na.as_named_array(wire.y)
-        z = na.as_named_array(wire.z)
-
-        for index in wire.ndindex(axis_ignored="wire"):
-
-            vertices = np.stack(
-                arrays=[
-                    x[index].ndarray,
-                    y[index].ndarray,
-                    z[index].ndarray,
-                ],
-                axis=~0,
-            )
-
-            vertices = vertices.to_value(unit)
-
-            dxf.add_polyline(
-                vertices=vertices,
-            )
+        optika.mixins._dxf_polylines(
+            dxf=dxf,
+            points=wire,
+            axis="wire",
+            unit=unit,
+            layer=layer,
+            close=True,
+        )
 
 
 @dataclasses.dataclass(eq=False, repr=False)
