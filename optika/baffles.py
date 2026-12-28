@@ -148,6 +148,44 @@ def _buffer(polygon: "shapely.Geometry", distance: float) -> "shapely.Geometry":
     )
 
 
+def _join(openings: "shapely.Geometry", width: float) -> "shapely.Geometry":
+    """
+    Join every pair of the given openings which has a strip of material
+    narrower than `width` between them.
+
+    The two are joined by a bridge over everywhere that is within `width` of
+    both of them, and inside the smallest convex shape which holds them both,
+    so the bridge does not reach past their outer edges.  The material left
+    beside the bridge is then farther than `width` from one of the two, and
+    two parallel edges are joined along the whole strip between them.
+
+    Openings which are at least `width` apart are left as they were.
+
+    Parameters
+    ----------
+    openings
+        The openings to join.
+    width
+        The narrowest strip of material to leave between two openings.
+    """
+    shapely = _shapely()
+    while True:
+        pieces = shapely.get_parts(openings)
+        bridges = []
+        for i, piece_1 in enumerate(pieces):
+            for piece_2 in pieces[i + 1 :]:
+                if shapely.distance(piece_1, piece_2) < width:
+                    reach_1 = shapely.buffer(piece_1, width, quad_segs=16)
+                    reach_2 = shapely.buffer(piece_2, width, quad_segs=16)
+                    hull = shapely.union(piece_1, piece_2).convex_hull
+                    bridge = shapely.intersection(reach_1, reach_2)
+                    bridges.append(shapely.intersection(bridge, hull))
+        if not bridges:
+            return openings
+        # a bridge can come close to a third opening, so look again
+        openings = shapely.union_all([openings, *bridges])
+
+
 @dataclasses.dataclass(eq=False, repr=False)
 class Baffle(
     optika.mixins.DxfWritable,
@@ -301,7 +339,8 @@ class Baffle(
     """
     The narrowest strip of material left between two openings.
 
-    Openings which are closer together than this are joined.
+    Openings which are closer together than this are joined, by a bridge
+    over everywhere between them that is within this distance of both.
     """
 
     holes: Sequence[optika.apertures.AbstractAperture] = ()
@@ -384,6 +423,10 @@ class Baffle(
         the first.  So it passes light of any wavelength from a diffraction
         grating to its detector, for example.
 
+        If the aperture of either surface is made of several pieces, as the
+        :attr:`cutouts` of another baffle are, each piece of one is joined to
+        each piece of the other.
+
         Parameters
         ----------
         surface_1
@@ -412,7 +455,14 @@ class Baffle(
                 wire = surface.transformation(wire)
             if self.transformation is not None:
                 wire = self.transformation.inverse(wire)
-            wires.append(np.moveaxis(wire, "wire", f"_wire_{i}"))
+            wire = np.moveaxis(wire, "wire", f"_wire_{i}")
+            # Every piece of an aperture made of several is joined to every
+            # piece of the other, each pair with an opening of its own, even
+            # if both name the axis of their pieces the same.
+            axis = surface.aperture.axis_compound
+            if axis is not None:
+                wire = np.moveaxis(wire, axis, f"{axis}_{i + 1}")
+            wires.append(wire)
         start, stop = wires
 
         step = stop - start
@@ -423,10 +473,14 @@ class Baffle(
             fraction = -start.z / step.z
             crossing = start + fraction * step
 
+        # a plate in the plane of either surface is at the end of every
+        # line, to within rounding, and crosses all of them
+        rounding = (1 * u.nm / step.length).to_value(u.dimensionless_unscaled)
+
         hull = na.geometry.convex_hull(
             points=crossing.xy,
             axis=("_wire_0", "_wire_1"),
-            where=(0 <= fraction) & (fraction <= 1),
+            where=(-rounding <= fraction) & (fraction <= 1 + rounding),
         )
 
         return self._cut(
@@ -511,12 +565,16 @@ class Baffle(
         margin = self.margin.to_value(_unit)
         polygons = [_buffer(p, margin) for p in polygons]
 
-        # Growing the openings until those across a narrow strip of material
-        # meet, and then shrinking them by as much, fills in the strip and
-        # leaves the rest of their edges where they were.
-        half = self.width_web.to_value(_unit) / 2
+        width_web = self.width_web.to_value(_unit)
         openings = shapely.union_all(polygons)
-        openings = _buffer(_buffer(openings, half), -half)
+
+        # Growing the openings and then shrinking them by as much fills in
+        # every notch and hole narrower than the web, such as the sliver left
+        # where several beams overlap, and leaves the rest of their edges
+        # where they were.  It does not always fill the strip between two
+        # openings whose edges are not parallel, which are joined afterwards.
+        openings = _buffer(_buffer(openings, width_web / 2), -width_web / 2)
+        openings = _join(openings, width_web)
 
         if openings.is_empty:
             return []
@@ -548,7 +606,20 @@ class Baffle(
         if self.outline is None:
             return
         shapely = _shapely()
-        outline = shapely.Polygon(_coordinates(self.outline.wire(), axis="wire"))
+        outer, inner = self.outline.rings()
+        outer = _coordinates(outer, axis="wire")
+        inner = _coordinates(inner, axis="wire")
+        if np.allclose(outer[0], outer[~0]):
+            # the two edges are loops of their own, and the inner one is a
+            # hole in the plate, unless it is only the center of a plate
+            # without one
+            outline = shapely.Polygon(outer)
+            hole = shapely.Polygon(inner)
+            if hole.area > 0:
+                outline = shapely.difference(outline, hole)
+        else:
+            # the two edges are the arcs of a sector, joined at their ends
+            outline = shapely.Polygon(np.concatenate([outer, inner[::-1]]))
         for ring in rings:
             if not outline.contains_properly(shapely.Polygon(ring)):
                 raise ValueError(

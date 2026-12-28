@@ -3273,7 +3273,8 @@ class AbstractSequentialSystem(
         the first leg crosses any plane upstream of the first surface.
         A leg which runs against the light, to a surface placed upstream of
         the one before it, is not a place the light goes, so it crosses
-        nothing.
+        nothing, and neither does the start of the leg after it, up to where
+        the light was before it ran backward.
 
         Parameters
         ----------
@@ -3329,6 +3330,17 @@ class AbstractSequentialSystem(
             if self.object_is_at_infinity:
                 index = na.arange(0, na.shape(length)[axis_surface], axis=axis_surface)
                 length = np.where(index == 0, np.inf * length.unit, length)
+
+            # A leg which runs against the light ends upstream of where the
+            # light is, so the leg after it starts there, and the light is on
+            # that leg only once it has made up the difference.
+            lengths = []
+            behind = 0 * length.unit
+            for i in range(na.shape(length)[axis_surface]):
+                length_i = length[{axis_surface: i}] + behind
+                behind = np.minimum(length_i, 0 * length.unit)
+                lengths.append(length_i)
+            length = na.stack(lengths, axis=axis_surface)
 
             # how far upstream the plane is of the surface each leg ends on,
             # which is not a number, or infinite, for a ray along the plane

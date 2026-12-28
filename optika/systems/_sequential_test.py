@@ -3105,8 +3105,8 @@ def test_beam_section_holds_the_rays_crossing_the_plane(
 def test_beam_section_ignores_a_leg_against_the_light() -> None:
     """
     A surface placed upstream of the one before it is reached by extending the
-    rays backward, where there is no light which the legs on either side do
-    not already have.
+    rays backward, where there is no light which the leg before does not
+    already have, and the leg after starts where the light was before that.
     """
 
     def flat(z: u.Quantity) -> optika.surfaces.Surface:
@@ -3123,19 +3123,37 @@ def test_beam_section_ignores_a_leg_against_the_light() -> None:
             *_system_newtonian.surfaces,
         ],
     )
-    section = system.beam_section(
-        transformation=na.transformations.Cartesian3dTranslation(z=200 * u.mm),
-        samples_field_stop=21,
-        samples_pupil_stop=21,
-    )
-    crosses = np.isfinite(section.vertices.x).all("vertex")
-    assert np.all(
-        crosses
-        == na.ScalarArray(
-            ndarray=np.array([True, False, True, False, True]),
-            axes=system.axis_surface,
+    kwargs = dict(samples_field_stop=21, samples_pupil_stop=21)
+
+    def crosses(
+        system: optika.systems.AbstractSequentialSystem,
+        z: u.Quantity,
+    ) -> list[bool]:
+        """Which legs of a system cross the plane at the given position."""
+        section = system.beam_section(
+            transformation=na.transformations.Cartesian3dTranslation(z=z),
+            **kwargs,
         )
+        result = np.isfinite(section.vertices.x).all("vertex")
+        return result.ndarray_aligned((system.axis_surface,)).tolist()
+
+    # The light passes 200 mm on its way in, on the first leg, and not again
+    # until it has come back from the primary at 500 mm.
+    assert crosses(system, 200 * u.mm) == [True, False, False, False, True]
+    assert crosses(system, 350 * u.mm) == [False, False, True, True, False]
+
+    # An empty surface behind the primary, which the light never reaches,
+    # leaves nothing to cross there on the leg after it either.
+    system = dataclasses.replace(
+        _system_newtonian,
+        surfaces=[
+            _system_newtonian.surfaces[0],
+            flat(600 * u.mm),
+            *_system_newtonian.surfaces[1:],
+        ],
     )
+    assert crosses(system, 550 * u.mm) == [False, False, False, False]
+    assert crosses(system, 350 * u.mm) == [True, False, True, False]
 
 
 def _pupil_shared_box(

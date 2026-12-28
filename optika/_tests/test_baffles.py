@@ -1,6 +1,7 @@
 import pathlib
 import sys
 import ezdxf
+import shapely
 import numpy as np
 import pytest
 import astropy.units as u
@@ -304,6 +305,80 @@ def test_cut_loft_channels():
     assert np.allclose(np.sort(cutouts.vertices.x.mean("vertex").ndarray), x.ndarray)
 
 
+@pytest.mark.parametrize("angle", [10, 25, 40, 55, 70] * u.deg)
+def test_cut_loft_in_the_plane_of_a_tilted_surface(angle: u.Quantity):
+    """
+    A plate in the plane of one of the two surfaces is at the end of every
+    line, and its opening is the whole aperture of that surface, however
+    rounding places the ends of the lines about the plate.
+    """
+    transformation = na.transformations.TransformationList(
+        [
+            na.transformations.Cartesian3dRotationX(angle),
+            na.transformations.Cartesian3dRotationY(2 * angle),
+            na.transformations.Cartesian3dTranslation(x=3 * u.mm, z=7 * u.mm),
+        ]
+    )
+    surface = optika.surfaces.Surface(
+        aperture=optika.apertures.RectangularAperture(10 * u.mm),
+        transformation=transformation,
+    )
+    for other in [-300 * u.mm, 300 * u.mm]:
+        result = optika.baffles.Baffle(transformation=transformation).cut_loft(
+            surface,
+            _surface(10 * u.mm, z=other),
+        )
+        vertices = result.beams[0].vertices
+        assert np.allclose(vertices.x.min(), -10 * u.mm)
+        assert np.allclose(vertices.x.max(), 10 * u.mm)
+        assert np.allclose(vertices.y.min(), -10 * u.mm)
+        assert np.allclose(vertices.y.max(), 10 * u.mm)
+        polygon = optika.baffles._polygon(vertices, axis="vertex")
+        assert np.isclose(polygon.area, 400)
+
+
+@pytest.mark.parametrize("num", [2, 3])
+def test_cut_loft_between_the_cutouts_of_other_baffles(num: int):
+    """
+    Every opening of one plate is joined to every opening of another, so a
+    plate between them passes the lines which cross from one side to the
+    other, even though both plates name the axis of their openings the same.
+    """
+    x_1 = na.ScalarArray([-30, 30] * u.mm, axes="channel")
+    x_2 = na.linspace(-30, 30, axis="channel", num=num) * u.mm
+    plates = [
+        _cut_rectangle(
+            baffle=optika.baffles.Baffle(
+                transformation=na.transformations.Cartesian3dTranslation(z=z),
+            ),
+            half_width=5 * u.mm,
+            x=x,
+        )
+        for x, z in [(x_1, 20 * u.mm), (x_2, 80 * u.mm)]
+    ]
+    surfaces = [
+        optika.surfaces.Surface(
+            aperture=plate.cutouts,
+            transformation=plate.transformation,
+        )
+        for plate in plates
+    ]
+    assert surfaces[1].aperture.vertices.shape["cutout"] == num
+
+    result = optika.baffles.Baffle(
+        transformation=na.transformations.Cartesian3dTranslation(z=50 * u.mm),
+    ).cut_loft(*surfaces)
+
+    beam = result.beams[0].vertices
+    assert beam.shape == dict(cutout_1=2, cutout_2=num, vertex=beam.shape["vertex"])
+
+    # halfway between the plates, a line crosses at the mean of its ends
+    x = (x_1[dict(channel=[0, 0, 1, 1])] + x_2[dict(channel=[0, ~0, 0, ~0])]) / 2
+    x = np.moveaxis(x, "channel", "point")
+    point = na.Cartesian3dVectorArray(x, 0 * u.mm, 0 * u.mm)
+    assert np.all(result.cutouts(point))
+
+
 def test_cut_loft_without_an_aperture():
     surface = optika.surfaces.Surface(name="open")
     with pytest.raises(ValueError, match="surface 'open' has no aperture"):
@@ -341,6 +416,106 @@ def test_width_web(width_web: u.Quantity, num_cutouts: int):
     bound = na.Cartesian2dVectorArray(23.5, 11) * u.mm
     assert np.allclose(result.bound_lower.xy, -bound)
     assert np.allclose(result.bound_upper.xy, bound)
+
+
+def _cut_shape(
+    baffle: optika.baffles.Baffle,
+    aperture: optika.apertures.AbstractAperture,
+    x: u.Quantity,
+    angle: u.Quantity = 0 * u.deg,
+) -> optika.baffles.Baffle:
+    """
+    Cut an opening for a beam with a constant cross section.
+
+    Parameters
+    ----------
+    baffle
+        The baffle to cut, which has to be between 0 and 100 mm.
+    aperture
+        The cross section of the beam.
+    x
+        The horizontal position of its center.
+    angle
+        How far to roll the beam about its center.
+    """
+    surfaces = [
+        optika.surfaces.Surface(
+            aperture=aperture,
+            transformation=na.transformations.TransformationList(
+                [
+                    na.transformations.Cartesian3dRotationZ(angle),
+                    na.transformations.Cartesian3dTranslation(x=x, z=z),
+                ]
+            ),
+        )
+        for z in [0 * u.mm, 100 * u.mm]
+    ]
+    return baffle.cut_loft(*surfaces)
+
+
+@pytest.mark.parametrize("gap", [0.1, 0.5, 1.0, 1.5, 1.9, 2.1, 3.0] * u.mm)
+@pytest.mark.parametrize("shape", ["round", "corner"])
+def test_width_web_between_edges_which_are_not_parallel(
+    gap: u.Quantity,
+    shape: str,
+):
+    """
+    Openings whose facing edges are not parallel, two round ones or a corner
+    facing an edge, are joined if there is less than :attr:`width_web` of
+    material between them, and left as they were otherwise.
+    """
+    margin = 1 * u.mm
+    width_web = 2 * u.mm
+    baffle = optika.baffles.Baffle(margin=margin, width_web=width_web)
+    radius = 10 * u.mm
+    if shape == "round":
+        separation = radius + margin + gap + margin
+        circle = optika.apertures.CircularAperture(radius, samples_wire=361)
+        baffle = _cut_shape(baffle, circle, x=0 * u.mm)
+        baffle = _cut_shape(baffle, circle, x=separation + radius)
+    else:
+        # the margin keeps the corner sharp, so it reaches farther there
+        separation = radius + margin + gap + margin * np.sqrt(2)
+        square = optika.apertures.RectangularAperture(radius)
+        baffle = _cut_shape(baffle, square, x=0 * u.mm)
+        baffle = _cut_shape(
+            baffle=baffle,
+            aperture=square,
+            x=separation + radius * np.sqrt(2),
+            angle=45 * u.deg,
+        )
+
+    separate = baffle.replace(width_web=0 * u.mm)._rings()
+    assert len(separate) == 2
+
+    rings = baffle._rings()
+    if gap < width_web:
+        assert len(rings) == 1
+    else:
+        assert len(rings) == 2
+        areas = [shapely.Polygon(ring).area for ring in rings]
+        areas_separate = [shapely.Polygon(ring).area for ring in separate]
+        assert np.allclose(np.sort(areas), np.sort(areas_separate))
+
+
+def test_width_web_joins_a_third_opening_near_the_bridge():
+    """
+    The bridge between two openings can leave too little material beside a
+    third, which was far enough from both, and then it is joined as well.
+    """
+    baffle = optika.baffles.Baffle(margin=0 * u.mm, width_web=2 * u.mm)
+    circle = optika.apertures.CircularAperture(10 * u.mm, samples_wire=361)
+    baffle = _cut_shape(baffle, circle, x=-10.5 * u.mm)
+    baffle = _cut_shape(baffle, circle, x=10.5 * u.mm)
+    assert len(baffle._rings()) == 1
+
+    small = optika.apertures.RectangularAperture(
+        half_width=na.Cartesian2dVectorArray(0.1, 0.5) * u.mm,
+        transformation=na.transformations.Cartesian3dTranslation(y=7.5 * u.mm),
+    )
+    with_small = _cut_shape(baffle, small, x=0 * u.mm)
+    assert len(with_small.replace(width_web=0 * u.mm)._rings()) == 3
+    assert len(with_small._rings()) == 1
 
 
 def test_cutouts_surround_material():
@@ -427,6 +602,53 @@ def test_to_dxf_opening_past_the_edge(tmp_path: pathlib.Path):
         baffle.to_dxf(file=file, unit=u.mm)
     baffle.replace(outline=None).to_dxf(file=file, unit=u.mm)
     assert len(_polylines(file)) == 1
+
+
+@pytest.mark.parametrize(
+    argnames="outline,x_inside,x_outside",
+    argvalues=[
+        (
+            optika.apertures.AnnularAperture(
+                radius_inner=5 * u.mm,
+                radius_outer=60 * u.mm,
+            ),
+            [30, -30] * u.mm,
+            [0, 12, 55] * u.mm,
+        ),
+        (
+            optika.apertures.AnnularAperture(
+                radius_inner=5 * u.mm,
+                radius_outer=60 * u.mm,
+                angle_start=-90 * u.deg,
+                angle_stop=90 * u.deg,
+            ),
+            [30] * u.mm,
+            [-30, 9, 55] * u.mm,
+        ),
+        (
+            optika.apertures.CircularAperture(60 * u.mm),
+            [30, 0, -30] * u.mm,
+            [55] * u.mm,
+        ),
+    ],
+)
+def test_to_dxf_outline_with_a_hole(
+    tmp_path: pathlib.Path,
+    outline: optika.apertures.AbstractAperture,
+    x_inside: u.Quantity,
+    x_outside: u.Quantity,
+):
+    """
+    A plate can be a ring or a sector of one, and an opening is drawn
+    anywhere on it, but not across its hole or its edges.
+    """
+    baffle = optika.baffles.Baffle(outline=outline)
+    file = tmp_path / "baffle.dxf"
+    for x in x_inside:
+        _cut_rectangle(baffle, 10 * u.mm, x=x).to_dxf(file=file, unit=u.mm)
+    for x in x_outside:
+        with pytest.raises(ValueError, match="past the edge of the plate"):
+            _cut_rectangle(baffle, 10 * u.mm, x=x).to_dxf(file=file, unit=u.mm)
 
 
 def test_without_shapely(monkeypatch: pytest.MonkeyPatch):
