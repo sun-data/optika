@@ -3500,6 +3500,8 @@ class AbstractSequentialSystem(
         normalized_pupil
             A boolean flag indicating whether the `pupil` parameter is given
             in normalized or physical units.
+            If neither it nor `normalized_field` is set, the stops are not
+            solved for, and the system does not need to have any.
         seed
             The seed of the draw which places a ray at a point drawn
             uniformly inside each pupil cell, drawn afresh at every
@@ -3513,6 +3515,11 @@ class AbstractSequentialSystem(
             :attr:`~optika.rays.AbstractRayVectorArray.intensity`.
             If :obj:`False`, the intensity of each ray is the irradiance
             times the area of its pupil cell and nothing else.
+
+        Raises
+        ------
+        ValueError
+            If `axis_pupil` is not two different axes of `pupil`.
 
         See Also
         --------
@@ -3604,10 +3611,14 @@ class AbstractSequentialSystem(
             pupil=pupil,
         )
 
-        rayfunction_stops, pupil_fit = self._stops_and_pupil_fit(
-            wavelength,
-            normalized_pupil,
-        )
+        # A name the grid does not carry would be dropped without a word,
+        # and leave cells with no area.
+        axes = set(axis_pupil)
+        if len(axis_pupil) != 2 or len(axes) != 2 or not axes <= set(pupil.shape):
+            raise ValueError(
+                "`axis_pupil` must be two different axes of `pupil`, "
+                f"got {axis_pupil} for a grid with axes {tuple(pupil.shape)}."
+            )
 
         # A random position is drawn in every cell at every wavelength and
         # field position, for the reasons given in
@@ -3629,41 +3640,57 @@ class AbstractSequentialSystem(
             seed=seed,
         )
 
-        # The samples are placed in the coordinates the grid was given in
-        # and only then made physical, so that a normalized pupil is mapped
-        # onto the entrance pupil of each ray's own field position.
-        grid = self._denormalize_grid_from_rays(
-            grid=optika.vectors.ObjectVectorArray(
+        if normalized_field or normalized_pupil:
+            rayfunction_stops, pupil_fit = self._stops_and_pupil_fit(
+                wavelength,
+                normalized_pupil,
+            )
+
+            # The samples are placed in the coordinates the grid was given
+            # in and only then made physical, so that a normalized pupil is
+            # mapped onto the entrance pupil of each ray's own field
+            # position.
+            grid = self._denormalize_grid_from_rays(
+                grid=optika.vectors.ObjectVectorArray(
+                    wavelength=wavelength,
+                    field=field,
+                    pupil=samples,
+                ),
+                rayfunction_stops=rayfunction_stops,
+                pupil_fit=pupil_fit,
+                normalized_field=normalized_field,
+                normalized_pupil=normalized_pupil,
+            )
+            wavelength = grid.wavelength
+            field = grid.field
+            samples = grid.pupil
+
+            # the vertices of every pupil cell, mapped onto that same
+            # entrance pupil, give the area each ray stands for
+            area = self._area_pupil_cells(
                 wavelength=wavelength,
                 field=field,
-                pupil=samples,
-            ),
-            rayfunction_stops=rayfunction_stops,
-            pupil_fit=pupil_fit,
-            normalized_field=normalized_field,
-            normalized_pupil=normalized_pupil,
-        )
+                pupil=pupil,
+                axis_pupil=axis_pupil,
+                rayfunction_stops=rayfunction_stops,
+                pupil_fit=pupil_fit,
+                normalized_pupil=normalized_pupil,
+            )
 
-        # the vertices of every pupil cell, mapped onto that same entrance
-        # pupil, give the area each ray stands for
-        area = self._area_pupil_cells(
-            wavelength=grid.wavelength,
-            field=grid.field,
-            pupil=pupil,
-            axis_pupil=axis_pupil,
-            rayfunction_stops=rayfunction_stops,
-            pupil_fit=pupil_fit,
-            normalized_pupil=normalized_pupil,
-        )
+        else:
+            # A grid which is physical already needs neither stop, so they
+            # are not solved for, as :meth:`rayfunction` does not, and a
+            # system without them can still be traced.
+            area = np.abs(pupil.volume_cell(axis=axis_pupil))
 
         if intensity is not None:
             area = intensity * area
 
         return self.rayfunction(
             intensity=area,
-            wavelength=grid.wavelength,
-            field=grid.field,
-            pupil=grid.pupil,
+            wavelength=wavelength,
+            field=field,
+            pupil=samples,
             normalized_field=False,
             normalized_pupil=False,
             efficiency=efficiency,

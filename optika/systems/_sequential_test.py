@@ -1781,6 +1781,22 @@ def test_rayfunction_from_pupil_vertices_draws_the_pupil_at_every_field_point() 
     assert np.any(pupil[{axis: 0}] != pupil[{axis: 1}])
 
 
+def test_rayfunction_from_pupil_vertices_default_pupil() -> None:
+    """
+    Given no pupil grid, the rays are traced through the cells of the grid
+    :meth:`area_effective` uses when given none.
+    """
+    system = _system_round_pupil()
+    vertices = system._pupil_vertices_default
+
+    result = system.rayfunction_from_pupil_vertices()
+    expected = system.rayfunction_from_pupil_vertices(pupil=vertices)
+
+    assert result.shape == {axis: num - 1 for axis, num in vertices.shape.items()}
+    assert np.all(result.outputs.position.x == expected.outputs.position.x)
+    assert np.all(result.outputs.intensity == expected.outputs.intensity)
+
+
 def test_rayfunction_from_pupil_vertices_scales_with_the_irradiance() -> None:
     """
     The rays carry the irradiance times the area of their pupil cells, times
@@ -1805,6 +1821,61 @@ def test_rayfunction_from_pupil_vertices_scales_with_the_irradiance() -> None:
     assert np.allclose(area, 1 * u.mm**2)
     assert na.unit_normalized(result).is_equivalent(u.erg / u.s)
     assert np.allclose(result, irradiance * area / 2)
+
+
+def test_rayfunction_from_pupil_vertices_physical_does_not_solve_for_the_stops(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A grid given in physical units is traced without solving for the stops,
+    as :meth:`rayfunction` traces it, so a system without them still works.
+    """
+    system = _system_round_pupil()
+    axis = ("pupil_x", "pupil_y")
+    pupil = _grid_vertices("pupil", num=11, span=5.5) * u.mm
+    kwargs = dict(
+        wavelength=600 * u.nm,
+        field=na.Cartesian2dVectorArray(0, 0) * u.deg,
+        normalized_field=False,
+        normalized_pupil=False,
+    )
+
+    def fail(*args: Any, **kwargs: Any) -> None:
+        raise AssertionError("the stops were solved for")
+
+    monkeypatch.setattr(type(system), "_stops_and_pupil_fit", fail)
+
+    result = system.rayfunction_from_pupil_vertices(pupil=pupil, **kwargs)
+    expected = system.rayfunction(pupil=pupil.cell_centers(axis), **kwargs)
+
+    assert np.all(result.outputs.position.x == expected.outputs.position.x)
+    assert np.allclose(result.outputs.intensity, 1 * u.mm**2)
+
+
+@pytest.mark.parametrize("coordinates_pupil", ["rectangular", "polar"])
+@pytest.mark.parametrize(
+    argnames="axis_pupil",
+    argvalues=[
+        ("pupil_x", "pupil_x"),
+        ("pupil_x", "pupil_Y"),
+        ("pupil_x", "pupil_y", "pupil_y"),
+    ],
+)
+def test_rayfunction_from_pupil_vertices_refuses_axes_the_grid_lacks(
+    coordinates_pupil: str,
+    axis_pupil: tuple[str, ...],
+) -> None:
+    """
+    Pupil axes which are not two different axes of the grid are refused,
+    rather than returning rays which carry no area.
+    """
+    system = _system_round_pupil(coordinates_pupil)
+
+    with pytest.raises(ValueError, match="two different axes"):
+        system.rayfunction_from_pupil_vertices(
+            pupil=_grid_vertices("pupil", num=6),
+            axis_pupil=axis_pupil,
+        )
 
 
 def test_area_effective_ignores_field_outside_the_field_of_view():
