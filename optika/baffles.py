@@ -13,7 +13,7 @@ import matplotlib.axes
 import astropy.units as u
 import named_arrays as na
 import optika
-from ezdxf.addons.r12writer import R12FastStreamWriter
+import ezdxf.layouts
 
 if TYPE_CHECKING:
     import shapely
@@ -631,9 +631,10 @@ class Baffle(
 
     def _write_to_dxf(
         self,
-        dxf: R12FastStreamWriter,
+        dxf: ezdxf.layouts.Modelspace,
         unit: u.Unit,
         transformation: None | na.transformations.AbstractTransformation = None,
+        layer: None | str = None,
         **kwargs,
     ) -> None:
         rings = self._rings()
@@ -645,11 +646,23 @@ class Baffle(
             self.transformation,
         )
 
-        for aperture in [self.outline, *cutouts, *self.holes]:
-            if aperture is not None:
-                aperture._write_to_dxf(
-                    dxf=dxf,
-                    unit=unit,
-                    transformation=transformation,
-                    **kwargs,
-                )
+        if layer is None:
+            layer = self.name if isinstance(self.name, str) else "baffle"
+
+        # The edge, the openings and the holes are each drawn on a layer of
+        # their own, so that each can be picked out in a CAD program.
+        roles = dict(
+            outline=[self.outline],
+            cutouts=cutouts,
+            holes=self.holes,
+        )
+        for role, apertures in roles.items():
+            for aperture in apertures:
+                if aperture is not None:
+                    aperture._write_to_dxf(
+                        dxf=dxf,
+                        unit=unit,
+                        transformation=transformation,
+                        layer=optika.mixins._dxf_layer(dxf, f"{layer}_{role}"),
+                        **kwargs,
+                    )

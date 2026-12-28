@@ -356,9 +356,16 @@ def test_cutouts_surround_material():
 
 
 def _polylines(file: pathlib.Path) -> list[np.ndarray]:
-    """The vertices of every polyline in a DXF file."""
+    """The vertices of every polyline in a DXF file, each a closed loop."""
     entities = ezdxf.readfile(file).modelspace().query("POLYLINE")
+    assert all(e.is_closed for e in entities)
     return [np.array([tuple(v) for v in e.points()]) for e in entities]
+
+
+def _layers(file: pathlib.Path) -> list[str]:
+    """The layer of every polyline in a DXF file."""
+    entities = ezdxf.readfile(file).modelspace().query("POLYLINE")
+    return [e.dxf.layer for e in entities]
 
 
 def test_to_dxf_in_the_plane_of_the_plate(tmp_path: pathlib.Path):
@@ -385,8 +392,15 @@ def test_to_dxf_in_the_plane_of_the_plate(tmp_path: pathlib.Path):
     outline, *cutouts, hole = _polylines(file)
 
     for polyline in [outline, *cutouts, hole]:
-        assert np.allclose(polyline[0], polyline[~0])
+        assert not np.allclose(polyline[0], polyline[~0])
         assert np.allclose(polyline[:, 2], 0)
+
+    assert _layers(file) == [
+        "baffle_outline",
+        "baffle_cutouts",
+        "baffle_cutouts",
+        "baffle_holes",
+    ]
 
     assert np.allclose(np.abs(outline[:, :2]).max(0), 80 / 25.4)
     assert np.allclose(np.abs(hole[:, :2]).max(0), 1 / 25.4)
@@ -400,9 +414,9 @@ def test_to_dxf_in_the_plane_of_the_plate(tmp_path: pathlib.Path):
         # the openings are padded to the same number of vertices by repeating
         # the last of each, which are left out of the drawing
         assert np.all(np.linalg.norm(np.diff(cutout, axis=0), axis=~0) > 0)
-        expected = expected[: len(cutout) - 1]
+        expected = expected[: len(cutout)]
         # the file has only six decimals
-        assert np.allclose(cutout[:~0, :2], expected, atol=2e-6)
+        assert np.allclose(cutout[:, :2], expected, atol=2e-6)
 
 
 def test_to_dxf_opening_past_the_edge(tmp_path: pathlib.Path):
