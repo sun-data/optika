@@ -81,8 +81,8 @@ def _blur(
         in each of the pixels around it,
         along the two axes of `axis_kernel`,
         which must have an odd number of pixels each.
-        If it varies along the axes of `axis_xy`, each pixel has its own
-        kernel.
+        If it varies along one or both axes of `axis_xy`, each row, column or
+        pixel has its own kernel.
     axis_xy
         The two logical axes of the pixel grid.
     axis_kernel
@@ -101,6 +101,9 @@ def _blur(
         and the kernel of each pixel is interpolated linearly at `position`
         as each pixel of the kernel is used,
         so that the kernels of all the pixels are never held at once.
+        The kernel and `nodes` may also vary along the axes of `axis_xy`,
+        in which case each row, column or pixel interpolates between nodes of
+        its own.
     """
     # the spread of the nominal values and of each sample of the
     # distributions, since the spread is a compiled loop
@@ -145,77 +148,94 @@ def _blur(
     shape_kernel = dict(na.shape(kernel))
     num_kernel = tuple(shape_kernel.pop(axis) for axis in axis_kernel)
     num_node = shape_kernel.pop(_axis_interpolation, 1)
+    shapes = [shape_values, shape_kernel]
     if interpolation is not None:
-        shape_kernel = na.broadcast_shapes(
-            shape_kernel,
-            na.shape(interpolation[0]),
-            {
-                axis: num
-                for axis, num in na.shape(interpolation[1]).items()
-                if axis != _axis_interpolation
-            },
-        )
+        shape_nodes = dict(na.shape(interpolation[1]))
+        shape_nodes.pop(_axis_interpolation, None)
+        shapes += [na.shape(interpolation[0]), shape_nodes]
 
-    shape = na.broadcast_shapes(shape_values, shape_kernel)
+    shape = na.broadcast_shapes(*shapes)
     shape_batch = {axis: num for axis, num in shape.items() if axis not in axis_xy}
-    shape_grid = shape_batch | {axis: shape[axis] for axis in axis_xy}
+    shape_pixel = {axis: shape[axis] for axis in axis_xy}
     shape_offset = dict(zip(axis_kernel, num_kernel))
     num_batch = math.prod(shape_batch.values())
-    num_x, num_y = (shape[axis] for axis in axis_xy)
+    num_x, num_y = shape_pixel.values()
 
     def batched(
         array: na.AbstractScalar,
-        shape_array: dict[str, int],
+        shape_trailing: dict[str, int],
         unit: None | u.UnitBase = None,
     ) -> tuple[np.ndarray, None | u.UnitBase]:
         """
-        An array broadcast to `shape_array`, whose leading axes are those of
-        the batch, with those axes collapsed into one,
+        An array broadcast to the axes of the batch followed by
+        `shape_trailing`, with the axes of the batch collapsed into one,
         as floating-point numbers in `unit` if given, and its unit.
+        An axis of length one in `shape_trailing` is one which the array
+        does not vary along.
         """
-        array = na.broadcast_to(array, shape_array)
-        ndarray, unit = _magnitude(array.ndarray_aligned(tuple(shape_array)), unit)
-        shape_trailing = tuple(shape_array.values())[len(shape_batch) :]
-        return ndarray.reshape((num_batch,) + shape_trailing), unit
+        shape_array = shape_batch | shape_trailing
+        ndarray = na.as_named_array(array).ndarray_aligned(tuple(shape_array))
+        ndarray, unit = _magnitude(ndarray, unit)
+        ndarray = np.broadcast_to(ndarray, tuple(shape_array.values()))
+        return ndarray.reshape((num_batch,) + tuple(shape_trailing.values())), unit
 
-    x, unit_values = batched(values, shape_grid)
+    x, unit_values = batched(values, shape_pixel)
 
-    if interpolation is not None:
-        # each pixel has the kernel between two nodes
-        shape_nodes = shape_batch | {_axis_interpolation: num_node}
-        table, unit_kernel = batched(kernel, shape_nodes | shape_offset)
-        position, unit_position = batched(interpolation[0], shape_grid)
-        nodes, _ = batched(interpolation[1], shape_nodes, unit_position)
+    # The table holds a kernel for every node and for every pixel along the
+    # axes of the grid which the kernel varies along.
+    shape_entry = {
+        axis: num for axis, num in shape_pixel.items() if axis in shape_kernel
+    }
+    shape_table = shape_entry | {_axis_interpolation: num_node} | shape_offset
+    table, unit_kernel = batched(kernel, shape_table)
+    num_entry = math.prod(shape_entry.values()) * num_node
+    table = table.reshape((num_batch, num_entry) + num_kernel)
+
+    # The entry of the table holding the first node of the kernel of each
+    # pixel, the entries being in the order of the axes of `shape_table`.
+    entry = np.zeros((num_x, num_y), dtype=np.int64)
+    stride = num_node
+    for axis, i in reversed(tuple(zip(axis_xy, np.indices((num_x, num_y))))):
+        if axis in shape_entry:
+            entry = entry + stride * i
+            stride = stride * shape_entry[axis]
+
+    if interpolation is None:
+        index = np.broadcast_to(entry, x.shape)
+        weight = np.broadcast_to(np.zeros((1, 1, 1)), x.shape)
+    else:
+        # each pixel has the kernel between two of its nodes
+        position, unit_position = batched(interpolation[0], shape_pixel)
+        nodes, _ = batched(
+            array=interpolation[1],
+            shape_trailing={
+                axis: num if axis in shape_nodes else 1
+                for axis, num in shape_pixel.items()
+            }
+            | {_axis_interpolation: num_node},
+            unit=unit_position,
+        )
         index = np.empty(x.shape, dtype=np.int64)
         weight = np.empty(x.shape)
-        _interpolation_weights(position, nodes, index, weight)
-        uniform = False
-    elif any(axis in na.shape(kernel) for axis in axis_xy):
-        # each pixel has its own kernel
-        table, unit_kernel = batched(kernel, shape_grid | shape_offset)
-        table = table.reshape((num_batch, num_x * num_y) + num_kernel)
-        index = np.arange(num_x * num_y, dtype=np.int64).reshape((1, num_x, num_y))
-        index = np.broadcast_to(index, x.shape)
-        weight = np.broadcast_to(np.zeros((1, 1, 1)), x.shape)
-        uniform = False
-    else:
-        # every pixel has the same kernel
-        table, unit_kernel = batched(kernel, shape_batch | shape_offset)
-        table = table.reshape((num_batch, 1) + num_kernel)
-        index = np.broadcast_to(np.zeros((1, 1, 1), dtype=np.int64), x.shape)
-        weight = np.broadcast_to(np.zeros((1, 1, 1)), x.shape)
-        uniform = True
+        _interpolation_weights(
+            position=np.ascontiguousarray(position),
+            nodes=np.ascontiguousarray(nodes),
+            index=index,
+            weight=weight,
+        )
+        index += entry
 
     result = _blur_compiled(
         values=np.ascontiguousarray(x),
         table=np.ascontiguousarray(table),
         index=index,
         weight=weight,
-        uniform=uniform,
+        uniform=num_entry == 1,
         wrap=wrap,
         transpose=transpose,
     )
 
+    shape_grid = shape_batch | shape_pixel
     result = result.reshape(tuple(shape_grid.values()))
     if unit_values is not None or unit_kernel is not None:
         unit = u.dimensionless_unscaled
@@ -248,25 +268,30 @@ def _interpolation_weights(
         The position of each pixel, of shape ``(batch, x, y)``.
     nodes
         The nodes of the interpolation, increasing along their last axis,
-        of shape ``(batch, node)``.
+        of shape ``(batch, x, y, node)``,
+        where an axis of the pixel grid of length one is one which the nodes
+        do not vary along.
     index
         The index of the node at or below each position, filled in place.
     weight
         The weight of the node above it, filled in place.
     """
     num_batch, num_x, num_y = position.shape
-    num_node = nodes.shape[1]
+    last_x = nodes.shape[1] - 1
+    last_y = nodes.shape[2] - 1
+    num_node = nodes.shape[3]
     for t in numba.prange(num_batch * num_x):
         b = t // num_x
         i = t % num_x
         for j in range(num_y):
             p = position[b, i, j]
-            n = np.searchsorted(nodes[b], p, side="right") - 1
+            nodes_pixel = nodes[b, min(i, last_x), min(j, last_y)]
+            n = np.searchsorted(nodes_pixel, p, side="right") - 1
             n = min(max(n, 0), max(num_node - 2, 0))
             w = 0.0
             if n + 1 < num_node:
-                low = nodes[b, n]
-                high = nodes[b, n + 1]
+                low = nodes_pixel[n]
+                high = nodes_pixel[n + 1]
                 if high > low:
                     w = min(max((p - low) / (high - low), 0.0), 1.0)
             index[b, i, j] = n

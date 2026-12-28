@@ -366,9 +366,67 @@ class AbstractImagingSensor(
             (axis_wavelength,) = shape_wavelength
         return axis_wavelength
 
+    def _pixels_broadcast(
+        self,
+        image: na.AbstractScalar | u.Quantity,
+    ) -> na.AbstractScalar:
+        """
+        An image broadcast along each axis of the pixel grid,
+        :attr:`axis_pixel`, which it does not vary along,
+        to the number of pixels of the sensor along that axis,
+        so that an image which is the same in every pixel, such as a flat
+        field, covers the whole sensor.
+
+        Parameters
+        ----------
+        image
+            The values of an image in each pixel.
+        """
+        shape = na.shape(image)
+        shape_pixel = {
+            self.axis_pixel.x: self.num_pixel.x,
+            self.axis_pixel.y: self.num_pixel.y,
+        }
+        shape_missing = {
+            axis: num for axis, num in shape_pixel.items() if axis not in shape
+        }
+        if not shape_missing:
+            return image
+        return na.broadcast_to(image, shape | shape_missing)
+
+    def _check_axis_kernel(
+        self,
+        axis_x: str,
+        axis_y: str,
+        **arrays: float | u.Quantity | na.AbstractScalar,
+    ) -> None:
+        """
+        Raise a :class:`ValueError` if an axis of the kernel is also an axis
+        of one of its arguments, such as a direction which varies over the
+        pixel grid.
+
+        Parameters
+        ----------
+        axis_x
+            The name of the horizontal axis of the kernel.
+        axis_y
+            The name of the vertical axis of the kernel.
+        arrays
+            The arguments the kernel varies along, by name.
+        """
+        for name, array in arrays.items():
+            for axis in (axis_x, axis_y):
+                if axis in na.shape(array):
+                    raise ValueError(
+                        f"The axes of the kernel, {(axis_x, axis_y)}, must not be "
+                        f"axes of `{name}`, which has the shape {na.shape(array)}."
+                    )
+
     def kernel(
         self,
         wavelength: u.Quantity | na.AbstractScalar,
+        axis_x: str,
+        axis_y: str,
         direction: float | na.AbstractScalar = 1,
         num: None | int = None,
     ) -> na.FunctionArray[na.Cartesian2dVectorArray, na.AbstractScalar]:
@@ -381,13 +439,22 @@ class AbstractImagingSensor(
 
         :meth:`expose` without noise spreads the photons absorbed in each pixel
         with this kernel, so it is the point-spread function of the sensor.
-        The axes of the kernel have the names of the axes of the pixel grid,
-        :attr:`axis_pixel`, and it is centered on its middle pixel.
+        It is centered on its middle pixel.
+        A `direction` which varies over the pixel grid, as produced by
+        :meth:`collect`, gives each pixel a kernel of its own,
+        so the axes of the kernel must be named differently from the axes of
+        the pixel grid, :attr:`axis_pixel`.
 
         Parameters
         ----------
         wavelength
             The vacuum wavelength of the absorbed photons.
+        axis_x
+            The name of the axis of the kernel along the horizontal axis of
+            the pixel grid.
+        axis_y
+            The name of the axis of the kernel along the vertical axis of the
+            pixel grid.
         direction
             The cosine of the refracted angle inside the light-sensitive
             region, as produced by :meth:`collect`.
@@ -401,10 +468,17 @@ class AbstractImagingSensor(
             and a :class:`ValueError` is raised if that takes more than 101
             pixels, which usually means that a width is in the wrong unit.
         """
+        self._check_axis_kernel(
+            axis_x=axis_x,
+            axis_y=axis_y,
+            wavelength=wavelength,
+            direction=direction,
+        )
+
         return self.material.kernel(
             wavelength=wavelength,
-            axis_x=self.axis_pixel.x,
-            axis_y=self.axis_pixel.y,
+            axis_x=axis_x,
+            axis_y=axis_y,
             direction=direction,
             width_pixel=self.width_pixel,
             num=num,
@@ -413,6 +487,8 @@ class AbstractImagingSensor(
     def kernel_variance(
         self,
         wavelength: u.Quantity | na.AbstractScalar,
+        axis_x: str,
+        axis_y: str,
         direction: float | na.AbstractScalar = 1,
         num: None | int = None,
     ) -> na.FunctionArray[na.Cartesian2dVectorArray, na.AbstractScalar]:
@@ -432,6 +508,12 @@ class AbstractImagingSensor(
         ----------
         wavelength
             The vacuum wavelength of the absorbed photons.
+        axis_x
+            The name of the axis of the kernel along the horizontal axis of
+            the pixel grid, as in :meth:`kernel`.
+        axis_y
+            The name of the axis of the kernel along the vertical axis of the
+            pixel grid, as in :meth:`kernel`.
         direction
             The cosine of the refracted angle inside the light-sensitive
             region, as produced by :meth:`collect`.
@@ -441,6 +523,8 @@ class AbstractImagingSensor(
         """
         kernel = self.kernel(
             wavelength=wavelength,
+            axis_x=axis_x,
+            axis_y=axis_y,
             direction=direction,
             num=num,
         )
@@ -502,6 +586,9 @@ class AbstractImagingSensor(
             wavelength and pixel position.
             The wavelength inputs (``image.inputs.wavelength``) must be the
             bin *edges*, not the centers.
+            An image which does not vary along an axis of the pixel grid,
+            such as a flat field, is the same in each of the
+            :attr:`num_pixel` pixels of the sensor along that axis.
         direction
             The cosine of the refracted angle inside the light-sensitive region
             in each pixel, as produced by :meth:`collect`.
@@ -539,7 +626,7 @@ class AbstractImagingSensor(
         if timedelta is None:
             timedelta = self.timedelta_exposure
 
-        photons = image.outputs * timedelta
+        photons = self._pixels_broadcast(image.outputs) * timedelta
         wavelength = image.inputs.wavelength.cell_centers(axis_wavelength)
 
         def signal(noise: bool) -> na.AbstractScalar:
@@ -617,6 +704,9 @@ class AbstractImagingSensor(
             The wavelength inputs (``image.inputs.wavelength``) must be the
             bin *edges* the result is computed on, not the centers,
             even for a single readout.
+            An image which does not vary along an axis of the pixel grid,
+            such as a flat field, is the same in each of the
+            :attr:`num_pixel` pixels of the sensor along that axis.
         direction
             The cosine of the refracted angle inside the light-sensitive region,
             matching the value passed to :meth:`expose`.
@@ -637,7 +727,7 @@ class AbstractImagingSensor(
         wavelength = image.inputs.wavelength.cell_centers(axis_wavelength)
 
         result = self.material.signal_transposed(
-            electrons=image.outputs,
+            electrons=self._pixels_broadcast(image.outputs),
             wavelength=wavelength,
             direction=direction,
             width_pixel=self.width_pixel,
@@ -692,6 +782,9 @@ class AbstractImagingSensor(
             The wavelength inputs (``image.inputs.wavelength``) must be the
             bin *edges* the result is computed on, not the centers,
             even if `integrate` is :obj:`True`.
+            An image which does not vary along an axis of the pixel grid,
+            such as a flat field, is the same in each of the
+            :attr:`num_pixel` pixels of the sensor along that axis.
         direction
             The cosine of the refracted angle inside the light-sensitive region,
             matching the value passed to :meth:`expose`.
@@ -716,7 +809,7 @@ class AbstractImagingSensor(
         if timedelta is None:
             timedelta = self.timedelta_exposure
 
-        electrons = image.outputs
+        electrons = self._pixels_broadcast(image.outputs)
 
         if integrate:
             # spread the integrated readout uniformly across the wavelength bins

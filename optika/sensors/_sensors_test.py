@@ -6,6 +6,9 @@ import named_arrays as na
 import optika
 from optika._tests.test_surfaces import AbstractTestAbstractSurface
 
+_axis_kernel = ("kernel_x", "kernel_y")
+"""The names of the axes of the kernels of the sensors."""
+
 
 class AbstractTestAbstractImagingSensor(
     AbstractTestAbstractSurface,
@@ -142,12 +145,11 @@ class AbstractTestAbstractImagingSensor(
         kernel, centered on that pixel.
         """
         a = dataclasses.replace(a, timedelta_exposure=10 * u.s)
-        result = a.kernel(550 * u.nm)
+        result = a.kernel(550 * u.nm, *_axis_kernel)
 
         assert isinstance(result, na.FunctionArray)
         assert result.outputs.unit.is_equivalent(u.electron / u.photon)
-        num_x = result.outputs.shape[a.axis_pixel.x]
-        num_y = result.outputs.shape[a.axis_pixel.y]
+        num_x, num_y = (result.outputs.shape[axis] for axis in _axis_kernel)
 
         rate = np.zeros((12, 10)) * u.photon / u.s
         rate[6, 5] = 100 * u.photon / u.s
@@ -166,14 +168,37 @@ class AbstractTestAbstractImagingSensor(
             a.axis_pixel.y: slice(5 - num_y // 2, 5 + num_y // 2 + 1),
         }
         expected = 100 * u.photon / u.s * a.timedelta_exposure * result.outputs
-        assert np.allclose(electrons[window], expected)
+        assert np.allclose(
+            electrons[window].ndarray_aligned((a.axis_pixel.x, a.axis_pixel.y)),
+            expected.ndarray_aligned(_axis_kernel),
+        )
         assert np.isclose(electrons.sum(), expected.sum())
         assert electrons[{a.axis_pixel.x: 6, a.axis_pixel.y: 5}] == electrons.max()
 
+    def test_kernel_direction(self, a: optika.sensors.AbstractImagingSensor) -> None:
+        """
+        A direction which varies over the pixel grid gives each pixel the
+        kernel of its own direction,
+        and the axes of the kernel must not be axes of the direction.
+        """
+        wavelength = 304 * u.AA
+        angle = na.linspace(0, 20, axis=a.axis_pixel.x, num=3) * u.deg
+        direction = np.cos(angle)
+
+        result = a.kernel(wavelength, *_axis_kernel, direction=direction)
+        for i in range(direction.shape[a.axis_pixel.x]):
+            index = {a.axis_pixel.x: i}
+            expected = a.kernel(wavelength, *_axis_kernel, direction=direction[index])
+            assert result.inputs.shape == expected.inputs.shape
+            assert np.allclose(result.outputs[index], expected.outputs)
+
+        with pytest.raises(ValueError, match="axes of the kernel"):
+            a.kernel(wavelength, a.axis_pixel.x, a.axis_pixel.y, direction=direction)
+
     def test_kernel_variance(self, a: optika.sensors.AbstractImagingSensor) -> None:
         wavelength = 550 * u.nm
-        kernel = a.kernel(wavelength)
-        result = a.kernel_variance(wavelength)
+        kernel = a.kernel(wavelength, *_axis_kernel)
+        result = a.kernel_variance(wavelength, *_axis_kernel)
         assert isinstance(result, na.FunctionArray)
         assert result.outputs.unit.is_equivalent(u.electron**2 / u.photon)
 
@@ -236,11 +261,11 @@ class AbstractTestAbstractImagingSensor(
         # `expose`, and with it, it maps a uniform rate back onto itself
         # in the middle of a sensor wide enough that no charge reaching the
         # middle pixel leaves it
-        kernel = a.kernel(550 * u.nm)
+        kernel = a.kernel(550 * u.nm, *_axis_kernel)
         if kernel.outputs.size == 1:
             assert np.allclose(result.outputs, rate)
         else:
-            num = 4 * kernel.outputs.shape[a.axis_pixel.x]
+            num = 4 * kernel.outputs.shape[_axis_kernel[0]]
             shape = {a.axis_pixel.x: num, a.axis_pixel.y: num}
             uniform = na.FunctionArray(
                 inputs=na.SpectralPositionalVectorArray(
@@ -271,6 +296,28 @@ class AbstractTestAbstractImagingSensor(
         assert result.outputs.unit.is_equivalent(u.photon / u.s)
         assert "wavelength" in na.shape(result.outputs)
         assert np.all(np.isfinite(result.outputs.to_value(u.photon / u.s)))
+
+    def test_uniform_image(self, a: optika.sensors.AbstractImagingSensor) -> None:
+        """
+        An image which is the same in every pixel, given without the axes of
+        the pixel grid, such as a flat field,
+        is exposed, transposed and backprojected as the same image given on
+        every pixel of the sensor.
+        """
+        num_pixel = na.Cartesian2dVectorArray(12, 10)
+        a = dataclasses.replace(a, num_pixel=num_pixel, timedelta_exposure=10 * u.s)
+        shape = self._shape(a, wavelength=False)
+
+        cases = [
+            (a.expose, 100 * u.photon / u.s, dict(noise=False, integrate=False)),
+            (a.expose_transposed, 100 * u.electron, dict()),
+            (a.backproject, 100 * u.electron, dict(integrate=False)),
+        ]
+        for method, value, kwargs in cases:
+            result = method(self._image(a, value), **kwargs)
+            expected = method(self._image(a, na.broadcast_to(value, shape)), **kwargs)
+            assert result.outputs.shape == expected.outputs.shape
+            assert np.allclose(result.outputs, expected.outputs)
 
     def test_uncertainty(self, a: optika.sensors.AbstractImagingSensor) -> None:
         electrons = na.random.uniform(0, 1000, shape_random=self._shape(a))

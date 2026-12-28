@@ -1,8 +1,9 @@
-from typing import Literal
+from typing import Any, Callable, Literal
 from typing_extensions import Self
 import abc
 import functools
 import dataclasses
+import math
 import numpy as np
 import scipy.optimize
 import astropy.units as u
@@ -31,6 +32,7 @@ from ..diffusion._models import (
     _check_num,
     _indices_kernel,
 )
+from ..diffusion._quadrature import _num_gauss_legendre, _optical_depth_min
 from ._blur import _blur, _axis_interpolation
 
 __all__ = [
@@ -2123,12 +2125,259 @@ def _gain(
     return iqy * cce
 
 
-_num_interpolation_kernel = 16
+_num_interpolation_kernel = 9
 """
-The number of nodes the kernel of :func:`kernel_signal` is interpolated
-between when the absorption coefficient varies from pixel to pixel,
-see :func:`_spread`.
+The number of evenly spaced nodes the kernel of :func:`kernel_signal` is
+first interpolated between when the absorption coefficient varies from pixel
+to pixel, see :func:`_interpolate_kernel`.
 """
+
+_tolerance_interpolation_kernel = 1e-6
+"""
+The largest error of the interpolated kernel of :func:`kernel_signal`,
+relative to the largest value of the kernel, see :func:`_interpolate_kernel`.
+"""
+
+_num_halving_kernel_max = 10
+"""
+The most times an interval between the nodes of :func:`_interpolate_kernel`
+is halved.
+"""
+
+_size_kernel_max = 2**22
+"""
+The largest number of elements of the kernel of :func:`kernel_signal`,
+times the number of nodes on each interval of its average over depth,
+that :func:`_spread` evaluates at once, see :func:`_evaluate_blocks`.
+"""
+
+
+def _index(
+    a: Any,
+    index: dict[str, slice],
+) -> Any:
+    """
+    An argument of :func:`_kernel_signal` indexed along the axes of `index`
+    which it varies along.
+
+    Parameters
+    ----------
+    a
+        An array, which is indexed,
+        a model of diffusion, whose fields are indexed,
+        or a value without axes, which is returned unchanged.
+    index
+        A slice along each of some logical axes.
+    """
+    if isinstance(a, na.AbstractArray):
+        return a[index]
+    if isinstance(a, AbstractDiffusionModel):
+        return a.replace(
+            **{
+                field.name: _index(getattr(a, field.name), index)
+                for field in dataclasses.fields(a)
+                if field.init
+            }
+        )
+    return a
+
+
+def _evaluate_blocks(
+    function: Callable[..., na.AbstractScalar],
+    arrays: dict[str, Any],
+    size: int,
+) -> na.AbstractScalar:
+    """
+    A function of some arguments,
+    evaluated on blocks of their broadcast shape and put back together,
+    so that the number of elements of each block times `size` is at most
+    :obj:`_size_kernel_max`, unless the block is a single element.
+
+    The shape is halved along its longest axis until each block is small
+    enough.
+
+    Parameters
+    ----------
+    function
+        A function of the keyword arguments `arrays`,
+        whose result varies along every axis which they vary along.
+    arrays
+        The keyword arguments of `function`, each of which may be indexed by
+        :func:`_index`.
+    size
+        The number of elements `function` holds at once for each element of
+        the broadcast shape of `arrays`.
+    """
+    shape = na.broadcast_shapes(*(optika.shape(a) for a in arrays.values()))
+    if math.prod(shape.values()) * size <= _size_kernel_max:
+        return function(**arrays)
+
+    axis = max(shape, key=shape.__getitem__)
+    num = shape[axis]
+    if num == 1:
+        return function(**arrays)
+
+    blocks = [
+        _evaluate_blocks(
+            function=function,
+            arrays={name: _index(a, {axis: block}) for name, a in arrays.items()},
+            size=size,
+        )
+        for block in (slice(None, num // 2), slice(num // 2, None))
+    ]
+    return na.concatenate(blocks, axis=axis)
+
+
+def _any_except(
+    a: na.AbstractScalar,
+    axis: str,
+    num: int,
+) -> np.ndarray:
+    """
+    Whether an array of booleans is true anywhere at each index along one of
+    its logical axes, over its other axes and over the samples of an uncertain
+    array.
+
+    Parameters
+    ----------
+    a
+        An array of booleans, which may be uncertain.
+    axis
+        The logical axis to keep.
+    num
+        The number of indices along `axis`.
+    """
+    result = np.zeros(num, dtype=bool)
+    for b in (na.nominal(a), optika._util._distribution(a)):
+        b = na.as_named_array(b)
+        others = tuple(other for other in b.shape if other != axis)
+        if others:
+            b = b.any(axis=others)
+        result |= np.broadcast_to(b.ndarray_aligned((axis,)), (num,))
+    return result
+
+
+def _error_interpolation(
+    fraction: np.ndarray,
+    table: na.AbstractScalar,
+) -> na.AbstractScalar:
+    """
+    An estimate of the largest error of interpolating linearly between nodes
+    on each interval between them:
+    an eighth of the square of the width of the interval times the larger of
+    the second derivatives at its ends.
+
+    The second derivative at each node is estimated from it and its two
+    neighbors, and the first and last nodes take that of the node next to
+    them.
+    Unlike the error at the middle of an interval, this bound does not vanish
+    where the second derivative changes sign within the interval.
+
+    Parameters
+    ----------
+    fraction
+        The positions of at least three nodes, in increasing order.
+    table
+        The values at the nodes, along :obj:`_axis_interpolation`.
+    """
+    axis = _axis_interpolation
+    head = {axis: slice(None, -1)}
+    tail = {axis: slice(1, None)}
+
+    width = na.ScalarArray(np.diff(fraction), axes=axis)
+    slope = (table[tail] - table[head]) / width
+    curvature = 2 * (slope[tail] - slope[head]) / (width[tail] + width[head])
+    curvature = np.abs(curvature)
+    curvature = na.concatenate(
+        [
+            curvature[{axis: slice(None, 1)}],
+            curvature,
+            curvature[{axis: slice(-1, None)}],
+        ],
+        axis=axis,
+    )
+
+    return np.square(width) / 8 * np.maximum(curvature[head], curvature[tail])
+
+
+def _interpolate_kernel(
+    kernel: Callable[[na.AbstractScalar], na.AbstractScalar],
+    lower: na.AbstractScalar,
+    upper: na.AbstractScalar,
+    axis_kernel: tuple[str, str],
+) -> tuple[na.AbstractScalar, na.AbstractScalar]:
+    """
+    Nodes from `lower` to `upper` along :obj:`_axis_interpolation`,
+    and a kernel at each of them,
+    close enough together that interpolating linearly between them gives the
+    kernel to within :obj:`_tolerance_interpolation_kernel` of its largest
+    value.
+
+    The nodes start out as :obj:`_num_interpolation_kernel` evenly spaced
+    ones,
+    and every interval whose error, as estimated by
+    :func:`_error_interpolation`, is larger than the tolerance is halved,
+    until none is.
+    An interval is halved at most :obj:`_num_halving_kernel_max` times.
+
+    The nodes are at the same fractions of the way from `lower` to `upper`
+    for every element, so that they all have the same number,
+    and an interval is halved if the error is too large for any element or
+    for any sample of an uncertain kernel.
+
+    Parameters
+    ----------
+    kernel
+        The kernel as a function of the position along the axis of the
+        interpolation, along the axes of `axis_kernel`.
+    lower
+        The position of the first node.
+    upper
+        The position of the last node, at least `lower`.
+    axis_kernel
+        The two logical axes of the kernel.
+    """
+    axis = _axis_interpolation
+    width = upper - lower
+
+    def evaluate(
+        fraction: np.ndarray,
+    ) -> tuple[na.AbstractScalar, na.AbstractScalar]:
+        """
+        The nodes at the given fractions of the way from `lower` to `upper`,
+        and the kernel at each of them.
+        """
+        nodes = lower + width * na.ScalarArray(fraction, axes=axis)
+        return nodes, kernel(nodes)
+
+    fraction = np.linspace(0, 1, _num_interpolation_kernel)
+    nodes, table = evaluate(fraction)
+
+    for _ in range(_num_halving_kernel_max):
+        # the largest value of the kernel of each element
+        peak = np.abs(table).max((axis,) + axis_kernel)
+        far = _any_except(
+            a=_error_interpolation(fraction, table)
+            > _tolerance_interpolation_kernel * peak,
+            axis=axis,
+            num=fraction.size - 1,
+        )
+        if not far.any():
+            break
+
+        start = np.flatnonzero(far)
+        middle = (fraction[start] + fraction[start + 1]) / 2
+        nodes_middle, table_middle = evaluate(middle)
+
+        # put the middles in among the nodes, in order
+        fraction = np.concatenate([fraction, middle])
+        order = np.argsort(fraction, kind="stable")
+        fraction = fraction[order]
+        order = {axis: na.ScalarArray(order, axes=axis)}
+        nodes = na.concatenate([nodes, nodes_middle], axis=axis)[order]
+        table = na.concatenate([table, table_middle], axis=axis)[order]
+
+    return nodes, table
 
 
 def _spread(
@@ -2158,9 +2407,17 @@ def _spread(
     so if the absorption coefficient varies along axes which nothing else
     varies along, such as the axes of the pixel grid when the angle of
     incidence varies across the sensor,
-    the kernel is instead computed at :obj:`_num_interpolation_kernel` optical
-    depths of the light-sensitive region spanning those axes,
-    and interpolated linearly for each pixel.
+    the kernel is instead computed at nodes spanning the logarithm of the
+    optical depth of the light-sensitive region along those axes,
+    placed by :func:`_interpolate_kernel`,
+    and interpolated linearly in that logarithm for each pixel.
+
+    A kernel which varies along the axes of the pixel grid for another
+    reason, such as a wavelength which varies from pixel to pixel,
+    is computed for every pixel,
+    a block of pixels at a time by :func:`_evaluate_blocks`,
+    so that the average over depth does not hold the kernels of every pixel
+    at every depth at once.
 
     Parameters
     ----------
@@ -2197,44 +2454,60 @@ def _spread(
     """
     axis_kernel = ("_kernel_x", "_kernel_y")
 
-    shape = na.broadcast_shapes(
-        na.shape(wavelength),
-        na.shape(thickness_implant),
-        na.shape(thickness_substrate),
-        optika.shape(diffusion),
-        na.shape(width_pixel),
-        na.shape(cce_backsurface),
-        na.shape(temperature),
+    parameters = dict(
+        wavelength=wavelength,
+        thickness_implant=thickness_implant,
+        thickness_substrate=thickness_substrate,
+        diffusion=diffusion,
+        width_pixel=width_pixel,
+        cce_backsurface=cce_backsurface,
+        temperature=temperature,
     )
+    shape = na.broadcast_shapes(*(optika.shape(p) for p in parameters.values()))
     axis = tuple(a for a in na.shape(absorption) if a not in shape)
 
-    def kernel(absorption: u.Quantity | na.AbstractScalar) -> na.AbstractScalar:
+    # every kernel has the same number of pixels, so that the kernels of
+    # different blocks and different nodes can be put together
+    num = diffusion._num_kernel(None, thickness_substrate, width_pixel)
+
+    def kernel_block(**kwargs: Any) -> na.AbstractScalar:
+        """The kernel of :func:`kernel_signal` for a block of its arguments."""
         return _kernel_signal(
-            wavelength=wavelength,
-            absorption=absorption,
-            thickness_implant=thickness_implant,
-            thickness_substrate=thickness_substrate,
-            diffusion=diffusion,
-            width_pixel=width_pixel,
-            cce_backsurface=cce_backsurface,
-            temperature=temperature,
+            **kwargs,
             axis_x=axis_kernel[0],
             axis_y=axis_kernel[1],
+            num=num,
         ).outputs
+
+    def kernel(absorption: u.Quantity | na.AbstractScalar) -> na.AbstractScalar:
+        """The kernel of :func:`kernel_signal` for an absorption coefficient."""
+        return _evaluate_blocks(
+            function=kernel_block,
+            arrays=parameters | dict(absorption=absorption),
+            size=num**2 * _num_gauss_legendre,
+        )
 
     if not axis:
         table = kernel(absorption)
         interpolation = None
     else:
         optical_depth = (absorption * thickness_substrate).to(u.dimensionless_unscaled)
-        nodes = na.linspace(
-            start=optical_depth.min(axis),
-            stop=optical_depth.max(axis),
-            axis=_axis_interpolation,
-            num=_num_interpolation_kernel,
+        position = np.log(np.maximum(optical_depth.value, _optical_depth_min))
+
+        def kernel_position(position: na.AbstractScalar) -> na.AbstractScalar:
+            """
+            The kernel for the logarithm of the optical depth of the
+            light-sensitive region.
+            """
+            return kernel(np.exp(position) / thickness_substrate)
+
+        nodes, table = _interpolate_kernel(
+            kernel=kernel_position,
+            lower=position.min(axis),
+            upper=position.max(axis),
+            axis_kernel=axis_kernel,
         )
-        table = kernel(nodes / thickness_substrate)
-        interpolation = (optical_depth, nodes)
+        interpolation = (position, nodes)
 
     return _blur(
         values=values,

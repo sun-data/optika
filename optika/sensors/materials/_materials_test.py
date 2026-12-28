@@ -1001,21 +1001,35 @@ def test_signal_expected_uncertain(
         assert np.allclose(distribution, sample, rtol=1e-12)
 
 
-def test_signal_expected_direction() -> None:
+@pytest.mark.parametrize(
+    argnames="wavelength,angle_max",
+    argvalues=[
+        (304 * u.AA, 30 * u.deg),
+        (304 * u.AA, 70 * u.deg),
+        (na.linspace(300, 310, axis="pixel_y", num=4) * u.AA, 30 * u.deg),
+    ],
+)
+def test_signal_expected_direction(
+    wavelength: u.Quantity | na.AbstractScalar,
+    angle_max: u.Quantity,
+) -> None:
     """
     A direction which varies over the pixel grid gives the photons absorbed
     in each pixel the kernel of their own absorption coefficient,
-    interpolated to about one part in a million.
+    interpolated to one part in a million of the largest signal,
+    including past the critical angle of silicon at 304 angstroms,
+    where the absorption length shrinks sixteen-fold,
+    and with a wavelength which varies along the other axis of the grid.
     """
     axis_xy = ("pixel_x", "pixel_y")
     shape = dict(pixel_x=5, pixel_y=4)
-    angle = na.linspace(0, 30, axis="pixel_x", num=5) * u.deg
+    angle = na.linspace(0 * u.deg, angle_max, axis="pixel_x", num=5)
     angle = angle + na.linspace(0, 5, axis="pixel_y", num=4) * u.deg
     direction = np.cos(angle)
     photons = na.random.uniform(0, 100, shape_random=shape) * u.photon
+    wavelength = na.as_named_array(wavelength)
 
     kwargs = dict(
-        wavelength=304 * u.AA,
         thickness_substrate=14 * u.um,
         diffusion=optika.sensors.diffusion.SlabDiffusionModel(
             thickness_depletion=7.55 * u.um,
@@ -1025,6 +1039,7 @@ def test_signal_expected_direction() -> None:
 
     result = optika.sensors.signal(
         photons_expected=photons,
+        wavelength=wavelength,
         direction=direction,
         absorbance=1,
         method="expected",
@@ -1033,6 +1048,7 @@ def test_signal_expected_direction() -> None:
     )
 
     # the electrons of each pixel spread with the kernel of its own direction
+    # and wavelength
     expected = 0 * u.electron
     for i_x in range(shape["pixel_x"]):
         for i_y in range(shape["pixel_y"]):
@@ -1041,6 +1057,7 @@ def test_signal_expected_direction() -> None:
             source[i_x, i_y] = photons[index].ndarray
             expected = expected + optika.sensors.signal(
                 photons_expected=na.ScalarArray(source, axes=axis_xy),
+                wavelength=wavelength[index],
                 direction=direction[index],
                 absorbance=1,
                 method="expected",
@@ -1049,6 +1066,94 @@ def test_signal_expected_direction() -> None:
             )
 
     assert np.allclose(result, expected, atol=1e-6 * expected.max().ndarray)
+
+
+def test_signal_expected_blocks(monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    A kernel which differs from pixel to pixel,
+    for a wavelength and a model of diffusion which vary over the pixel grid,
+    is the same when it is computed one pixel at a time.
+    """
+    axis_xy = ("pixel_x", "pixel_y")
+    shape = dict(pixel_x=5, pixel_y=4)
+    wavelength = na.linspace(300, 310, axis="pixel_x", num=5) * u.AA
+    wavelength = wavelength + na.linspace(0, 1, axis="pixel_y", num=4) * u.AA
+    thickness_depletion = na.linspace(7, 8, axis="pixel_x", num=5) * u.um
+
+    kwargs = dict(
+        photons_expected=na.random.uniform(0, 100, shape_random=shape) * u.photon,
+        wavelength=wavelength,
+        absorbance=1,
+        method="expected",
+        axis_xy=axis_xy,
+        thickness_substrate=14 * u.um,
+        diffusion=optika.sensors.diffusion.SlabDiffusionModel(
+            thickness_depletion=thickness_depletion,
+        ),
+        width_pixel=8 * u.um,
+    )
+
+    expected = optika.sensors.signal(**kwargs)
+    monkeypatch.setattr(optika.sensors.materials._materials, "_size_kernel_max", 1)
+    result = optika.sensors.signal(**kwargs)
+
+    assert np.allclose(result, expected, rtol=1e-12)
+
+
+@pytest.mark.parametrize(
+    argnames="kind",
+    argvalues=["smooth", "linear"],
+)
+def test_interpolate_kernel(kind: str) -> None:
+    """
+    Interpolating linearly between the nodes gives the kernel to within the
+    tolerance of its largest value for every element,
+    and a kernel which is linear needs no more than the first nodes.
+    """
+    materials = optika.sensors.materials._materials
+    axis = materials._axis_interpolation
+    axis_kernel = ("kernel_x", "kernel_y")
+    weight = na.ScalarArray(
+        ndarray=np.arange(1, 10).reshape(3, 3) * u.electron / u.photon,
+        axes=axis_kernel,
+    )
+
+    def kernel(position: na.AbstractScalar) -> na.AbstractScalar:
+        """A kernel which varies with the position along the interpolation."""
+        if kind == "linear":
+            return (1 + position) * weight
+        return np.exp(-np.square(position)) * weight
+
+    lower = na.ScalarArray(np.array([-3, 0.5]), axes="element")
+    upper = lower + 4
+
+    nodes, table = materials._interpolate_kernel(
+        kernel=kernel,
+        lower=lower,
+        upper=upper,
+        axis_kernel=axis_kernel,
+    )
+
+    num = materials._num_interpolation_kernel
+    if kind == "linear":
+        assert nodes.shape[axis] == num
+
+    position = lower + (upper - lower) * na.linspace(0, 1, axis="p", num=1001)
+    exact = kernel(position).ndarray_aligned(("element", "p") + axis_kernel)
+    nodes = nodes.ndarray_aligned(("element", axis))
+    table = table.ndarray_aligned(("element", axis) + axis_kernel)
+    position = position.ndarray_aligned(("element", "p"))
+    for e in range(lower.shape["element"]):
+        for a in range(3):
+            for b in range(3):
+                interpolated = np.interp(
+                    position[e],
+                    nodes[e],
+                    table[e, :, a, b].value,
+                )
+                error = np.abs(interpolated - exact[e, :, a, b].value)
+                peak = np.abs(exact[e]).max().value
+                assert np.all(error <= materials._tolerance_interpolation_kernel * peak)
 
 
 class AbstractTestAbstractSensorMaterial(

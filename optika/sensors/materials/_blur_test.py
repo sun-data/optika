@@ -53,6 +53,9 @@ _per_pixel = _rng.random((_num_w, _num_x, _num_y, _num_kernel_x, _num_kernel_y))
 _table = _rng.random((4, _num_w, _num_kernel_x, _num_kernel_y))
 _position = _rng.random((_num_x, _num_y))
 _nodes = np.array([0, 0.3, 0.5, 1])
+_per_row = _rng.random((_num_w, _num_x, _num_kernel_x, _num_kernel_y))
+_table_column = _rng.random((4, _num_w, _num_y, _num_kernel_x, _num_kernel_y))
+_nodes_row = np.sort(_rng.random((_num_x, 4)), axis=-1)
 
 
 def _same(w: int, jx: int, jy: int) -> np.ndarray:
@@ -71,6 +74,27 @@ def _interpolated(w: int, jx: int, jy: int) -> np.ndarray:
     for a in range(_num_kernel_x):
         for b in range(_num_kernel_y):
             result[a, b] = np.interp(_position[jx, jy], _nodes, _table[:, w, a, b])
+    return result
+
+
+def _row(w: int, jx: int, jy: int) -> np.ndarray:
+    """The kernel every pixel of a row shares."""
+    return _per_row[w, jx]
+
+
+def _interpolated_column(w: int, jx: int, jy: int) -> np.ndarray:
+    """
+    The kernel of a pixel interpolated between the nodes of its row,
+    in the table of its column.
+    """
+    result = np.empty((_num_kernel_x, _num_kernel_y))
+    for a in range(_num_kernel_x):
+        for b in range(_num_kernel_y):
+            result[a, b] = np.interp(
+                _position[jx, jy],
+                _nodes_row[jx],
+                _table_column[:, w, jy, a, b],
+            )
     return result
 
 
@@ -93,6 +117,22 @@ _kernels = dict(
             na.ScalarArray(_nodes, axes=_axis_interpolation),
         ),
     ),
+    per_row=(
+        na.ScalarArray(_per_row, axes=("w", "x", "kx", "ky")),
+        _row,
+        None,
+    ),
+    interpolated_column=(
+        na.ScalarArray(
+            _table_column,
+            axes=(_axis_interpolation, "w", "y", "kx", "ky"),
+        ),
+        _interpolated_column,
+        (
+            na.ScalarArray(_position, axes=("x", "y")),
+            na.ScalarArray(_nodes_row, axes=("x", _axis_interpolation)),
+        ),
+    ),
 )
 
 
@@ -107,8 +147,10 @@ def test_blur(
     """
     The spread, and its transpose, is the product with the explicit matrix
     whose column for each pixel is its kernel,
-    whether every pixel has the same kernel, its own, or one interpolated
-    between nodes.
+    whether every pixel has the same kernel, its own, that of its row,
+    one interpolated between nodes,
+    or one interpolated between the nodes of its row in the table of its
+    column.
     """
     kernel, function, interpolation = _kernels[kind]
     values = na.ScalarArray(_values, axes=("w", "x", "y"))
