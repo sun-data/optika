@@ -3426,6 +3426,249 @@ class AbstractSequentialSystem(
 
         return rayfunction
 
+    def rayfunction_from_pupil_vertices(
+        self,
+        intensity: None | float | u.Quantity | na.AbstractScalar = None,
+        wavelength: None | u.Quantity | na.AbstractScalar = None,
+        field: None | na.AbstractCartesian2dVectorArray = None,
+        pupil: None | na.AbstractCartesian2dVectorArray = None,
+        axis_pupil: None | tuple[str, str] = None,
+        normalized_field: bool = True,
+        normalized_pupil: bool = True,
+        seed: None | int = None,
+        efficiency: bool = True,
+    ) -> optika.rays.RayFunctionArray:
+        """
+        Similar to :meth:`rayfunction`, except that `pupil` is the vertices
+        of a grid of cells, one ray is traced through each cell, and every
+        ray carries the area of its own cell.
+
+        :meth:`rayfunction` traces exactly the pupil positions it is given
+        and gives every ray the same intensity, which is the right weight
+        only if the positions are spread evenly over the entrance pupil.
+        A normalized pupil seldom is: it is stretched onto the entrance pupil
+        of each field position, and a grid which is uniform in normalized
+        coordinates is denser wherever the pupil is narrower, most of all in
+        polar coordinates.
+        Here each ray is weighted by the physical area of the cell it stands
+        for, so that a sum over the pupil axes of any quantity times
+        :attr:`~optika.rays.AbstractRayVectorArray.intensity` is an integral
+        over the entrance pupil, however the grid was laid out.
+
+        If the object is at a finite distance, the pupil coordinates are the
+        directions of the rays leaving it, and the area of a cell is its
+        extent in those two angles instead.
+
+        The wavelengths and the field positions are points, as they are for
+        :meth:`rayfunction`.
+        The result has one element fewer than `pupil` along each of the two
+        pupil axes.
+
+        Parameters
+        ----------
+        intensity
+            The irradiance of the input rays, the energy per unit area of
+            the entrance pupil, or per unit of its angular extent if the
+            object is at a finite distance.
+            The intensity of each ray is this times the area of its pupil
+            cell, times the throughput of the system if `efficiency` is set.
+            If :obj:`None` (the default), the irradiance is unity, and the
+            intensity of each ray is an area.
+        wavelength
+            The wavelengths of the input rays.
+            If :obj:`None` (the default), ``self.grid_input.wavelength``
+            will be used.
+        field
+            The field positions of the input rays, in either normalized or
+            physical units.
+            If :obj:`None` (the default), ``self.grid_input.field``
+            will be used.
+        pupil
+            The **vertices** of the pupil grid, in either normalized or
+            physical units.
+            If :obj:`None` (the default), :math:`12 \\times 12` vertices
+            spanning the normalized pupil, so :math:`11 \\times 11` cells,
+            which is the grid :meth:`area_effective` uses when given none.
+        axis_pupil
+            The two logical axes of the pupil grid.
+            If :obj:`None` (the default), `pupil` should vary along only two
+            axes other than those of :attr:`shape`, the wavelengths, and the
+            field positions.
+        normalized_field
+            A boolean flag indicating whether the `field` parameter is given
+            in normalized or physical units.
+        normalized_pupil
+            A boolean flag indicating whether the `pupil` parameter is given
+            in normalized or physical units.
+        seed
+            The seed of the draw which places a ray at a point drawn
+            uniformly inside each pupil cell, drawn afresh at every
+            wavelength and field position.
+            If :obj:`None` (the default), each ray is traced through the
+            center of its cell instead, which is the same pupil position at
+            every field position.
+        efficiency
+            A boolean flag indicating whether to accumulate the efficiency of
+            each surface into
+            :attr:`~optika.rays.AbstractRayVectorArray.intensity`.
+            If :obj:`False`, the intensity of each ray is the irradiance
+            times the area of its pupil cell and nothing else.
+
+        See Also
+        --------
+        rayfunction : Traces exactly the given pupil positions, with every
+            ray given the same intensity.
+        area_effective : The integral of these intensities over the pupil,
+            fit as a function of wavelength.
+
+        Examples
+        --------
+        The centroid and RMS radius of the spot which a spherical mirror
+        makes at its paraxial focus, with each ray weighted by the area of
+        the pupil it stands for.
+
+        .. jupyter-execute::
+
+            import numpy as np
+            import astropy.units as u
+            import named_arrays as na
+            import optika
+
+            system = optika.systems.SequentialSystem(
+                surfaces=[
+                    optika.surfaces.Surface(
+                        name="mirror",
+                        sag=optika.sags.SphericalSag(-200 * u.mm),
+                        material=optika.materials.Mirror(),
+                        aperture=optika.apertures.CircularAperture(20 * u.mm),
+                        is_pupil_stop=True,
+                        transformation=na.transformations.Cartesian3dTranslation(
+                            z=100 * u.mm,
+                        ),
+                    ),
+                ],
+                sensor=optika.sensors.ImagingSensor(
+                    name="sensor",
+                    width_pixel=15 * u.um,
+                    axis_pixel=na.Cartesian2dVectorArray("detector_x", "detector_y"),
+                    timedelta_exposure=1 * u.s,
+                    num_pixel=na.Cartesian2dVectorArray(128, 128),
+                    is_field_stop=True,
+                ),
+                grid_input=optika.vectors.ObjectVectorArray(
+                    wavelength=500 * u.nm,
+                    field=0,
+                    pupil=0,
+                ),
+            )
+
+            axis_pupil = ("pupil_x", "pupil_y")
+
+            rays = system.rayfunction_from_pupil_vertices(
+                pupil=na.Cartesian2dVectorLinearSpace(
+                    start=-1,
+                    stop=1,
+                    axis=na.Cartesian2dVectorArray(*axis_pupil),
+                    num=22,
+                ),
+            ).outputs
+
+            weight = np.where(rays.unvignetted, rays.intensity, 0)
+
+            # The sum of the weights is the area of the entrance pupil
+            area = weight.sum(axis_pupil)
+
+            position = rays.position.xy
+            centroid = (weight * position).sum(axis_pupil) / area
+            offset = position - centroid
+            radius = np.sqrt((weight * offset.length**2).sum(axis_pupil) / area)
+
+            area.to(u.mm**2), radius.to(u.um)
+        """
+        grid_input = self.grid_input
+
+        if wavelength is None:
+            wavelength = grid_input.wavelength
+        if field is None:
+            field = grid_input.field
+        if pupil is None:
+            pupil = self._pupil_vertices_default
+
+        # The field and the wavelengths are often a single point or a line,
+        # so all of their axes are passed, which are only needed to tell
+        # which axes of the pupil grid are not their own.
+        axis_pupil = self._normalize_axis_pupil(
+            axis_pupil=axis_pupil,
+            axis_field=tuple(na.shape(field)),
+            axis_wavelength=tuple(na.shape(wavelength)),
+            pupil=pupil,
+        )
+
+        rayfunction_stops, pupil_fit = self._stops_and_pupil_fit(
+            wavelength,
+            normalized_pupil,
+        )
+
+        # A random position is drawn in every cell at every wavelength and
+        # field position, for the reasons given in
+        # :meth:`_rayfunction_stratified`.  The centers are the same
+        # everywhere, so they are left with the shape of the grid.
+        samples = pupil
+        if seed is not None:
+            samples = samples.broadcast_to(
+                na.broadcast_shapes(
+                    self.shape,
+                    na.shape(wavelength),
+                    na.shape(field),
+                    na.shape(pupil),
+                ),
+            )
+        samples = samples.cell_centers(
+            axis=axis_pupil,
+            random=seed is not None,
+            seed=seed,
+        )
+
+        # The samples are placed in the coordinates the grid was given in
+        # and only then made physical, so that a normalized pupil is mapped
+        # onto the entrance pupil of each ray's own field position.
+        grid = self._denormalize_grid_from_rays(
+            grid=optika.vectors.ObjectVectorArray(
+                wavelength=wavelength,
+                field=field,
+                pupil=samples,
+            ),
+            rayfunction_stops=rayfunction_stops,
+            pupil_fit=pupil_fit,
+            normalized_field=normalized_field,
+            normalized_pupil=normalized_pupil,
+        )
+
+        # the vertices of every pupil cell, mapped onto that same entrance
+        # pupil, give the area each ray stands for
+        area = self._area_pupil_cells(
+            wavelength=grid.wavelength,
+            field=grid.field,
+            pupil=pupil,
+            axis_pupil=axis_pupil,
+            rayfunction_stops=rayfunction_stops,
+            pupil_fit=pupil_fit,
+            normalized_pupil=normalized_pupil,
+        )
+
+        if intensity is not None:
+            area = intensity * area
+
+        return self.rayfunction(
+            intensity=area,
+            wavelength=grid.wavelength,
+            field=grid.field,
+            pupil=grid.pupil,
+            normalized_field=False,
+            normalized_pupil=False,
+            efficiency=efficiency,
+        )
+
     @functools.cached_property
     def rayfunction_default(self) -> optika.rays.RayFunctionArray:
         """

@@ -1266,6 +1266,44 @@ class AbstractTestAbstractSequentialSystem(
             assert isinstance(ax, plt.Axes)
             assert ax.has_data()
 
+    @pytest.mark.parametrize("seed", [None, 0])
+    def test_rayfunction_from_pupil_vertices(
+        self,
+        a: optika.systems.AbstractSequentialSystem,
+        seed: None | int,
+    ) -> None:
+        pupil = _grid_vertices("vertex", num=5)
+        axis_pupil = ("vertex_x", "vertex_y")
+
+        result = a.rayfunction_from_pupil_vertices(pupil=pupil, seed=seed)
+        assert isinstance(result, optika.rays.RayFunctionArray)
+
+        # one ray for each cell of the pupil grid, at every wavelength and
+        # field position
+        shape = na.broadcast_shapes(
+            a.shape,
+            na.shape(a.grid_input.wavelength),
+            na.shape(a.grid_input.field),
+            {axis: 5 for axis in axis_pupil},
+        )
+        assert result.shape == shape
+
+        # each ray carries the area of its pupil cell
+        area = a.rayfunction_from_pupil_vertices(
+            pupil=pupil,
+            seed=seed,
+            efficiency=False,
+        ).outputs.intensity
+        # of the aperture if the object is at infinity, and otherwise of the
+        # cone of directions it stands for
+        unit = u.mm**2 if a.object_is_at_infinity else u.deg**2
+        assert na.unit_normalized(area).is_equivalent(unit)
+        assert np.all(na.value(area) > 0)
+
+        # which the throughput of the system can only take away from
+        intensity = result.outputs.intensity
+        assert np.all(na.value(intensity) <= na.value(area))
+
 
 _objects = [
     None,
@@ -1576,6 +1614,197 @@ def test_rayfunction_efficiency_skipped():
     assert np.all(result.outputs.intensity == 1)
     assert np.all(result.outputs.position == expected.outputs.position)
     assert np.all(result.outputs.unvignetted == expected.outputs.unvignetted)
+
+
+def _system_round_pupil(
+    coordinates_pupil: str = "rectangular",
+    material: None | optika.materials.AbstractMaterial = None,
+) -> optika.systems.SequentialSystem:
+    """
+    A spherical mirror with a round aperture, focusing onto a sensor at its
+    paraxial focus, whose only aberration on the axis is spherical.
+
+    Parameters
+    ----------
+    coordinates_pupil
+        The coordinates a normalized pupil is sampled in.
+    material
+        The material of the mirror, a perfect mirror if :obj:`None`.
+    """
+    if material is None:
+        material = optika.materials.Mirror()
+    return optika.systems.SequentialSystem(
+        surfaces=[
+            optika.surfaces.Surface(
+                name="mirror",
+                sag=optika.sags.SphericalSag(-200 * u.mm),
+                material=material,
+                aperture=optika.apertures.CircularAperture(_radius_round_pupil),
+                is_pupil_stop=True,
+                transformation=na.transformations.Cartesian3dTranslation(
+                    z=100 * u.mm,
+                ),
+            ),
+        ],
+        sensor=optika.sensors.ImagingSensor(
+            name="sensor",
+            width_pixel=15 * u.um,
+            axis_pixel=na.Cartesian2dVectorArray("detector_x", "detector_y"),
+            timedelta_exposure=1 * u.s,
+            num_pixel=na.Cartesian2dVectorArray(128, 128),
+            is_field_stop=True,
+        ),
+        grid_input=optika.vectors.ObjectVectorArray(
+            wavelength=500 * u.nm,
+            field=0,
+            pupil=0,
+        ),
+        coordinates_pupil=coordinates_pupil,
+    )
+
+
+_radius_round_pupil = 20 * u.mm
+"""The radius of the aperture of :func:`_system_round_pupil`."""
+
+
+def _spot(
+    rays: optika.rays.AbstractRayVectorArray,
+    weight: float | na.AbstractScalar,
+    axis: tuple[str, str],
+) -> tuple[na.AbstractScalar, na.AbstractScalar]:
+    """
+    The total weight and the RMS radius of the spot the given rays make.
+
+    Parameters
+    ----------
+    rays
+        The rays on the sensor.
+    weight
+        The weight of each ray.
+    axis
+        The axes of the pupil, which the spot is summed over.
+    """
+    weight = np.where(rays.unvignetted, weight, 0)
+    total = weight.sum(axis)
+    position = rays.position.xy
+    offset = position - (weight * position).sum(axis) / total
+    radius = np.sqrt((weight * np.square(offset.length)).sum(axis) / total)
+    return total, radius
+
+
+@pytest.mark.parametrize("coordinates_pupil", ["rectangular", "polar"])
+@pytest.mark.parametrize("seed", [None, 0])
+def test_rayfunction_from_pupil_vertices_integrates_over_the_pupil(
+    coordinates_pupil: str,
+    seed: None | int,
+) -> None:
+    """
+    The intensities of the rays which pass sum to the area of the entrance
+    pupil, and the spot they make is the same size whichever coordinates the
+    pupil was sampled in.
+
+    A grid which is uniform in polar coordinates crowds its rays toward the
+    center of a round pupil, where the spherical aberration is least, so the
+    same rays counted equally make a spot which is too small.
+    """
+    system = _system_round_pupil(coordinates_pupil)
+    pupil = _grid_vertices("pupil", num=101)
+    axis = ("pupil_x", "pupil_y")
+
+    rays = system.rayfunction_from_pupil_vertices(pupil=pupil, seed=seed).outputs
+
+    area, radius = _spot(rays, rays.intensity, axis)
+    _, radius_unweighted = _spot(rays, 1, axis)
+
+    # the RMS radius of third-order spherical aberration at the paraxial
+    # focus, which is half the radius of the marginal ray
+    marginal = system.rayfunction(
+        pupil=na.Cartesian2dVectorArray(_radius_round_pupil, 0 * u.mm),
+        normalized_pupil=False,
+    ).outputs
+    radius_expected = marginal.position.xy.length / 2
+
+    # the edge of a polar pupil is known only at the samples of the stop,
+    # and the polygon through them is about a percent smaller than the circle
+    assert np.isclose(area, np.pi * np.square(_radius_round_pupil), rtol=0.02)
+    assert np.isclose(radius, radius_expected, rtol=0.02)
+
+    if coordinates_pupil == "polar":
+        assert radius_unweighted < 0.9 * radius
+
+
+def test_rayfunction_from_pupil_vertices_takes_the_cell_centers_unseeded() -> None:
+    """
+    Without a seed the rays are the ones :meth:`rayfunction` traces through
+    the centers of the cells, and with one they are drawn inside the cells,
+    the same way each time.
+    """
+    system = _system_round_pupil()
+    pupil = _grid_vertices("pupil", num=11)
+    axis = ("pupil_x", "pupil_y")
+
+    def trace(seed: None | int) -> na.AbstractScalar:
+        return system.rayfunction_from_pupil_vertices(
+            pupil=pupil,
+            seed=seed,
+        ).outputs.position.x
+
+    expected = system.rayfunction(pupil=pupil.cell_centers(axis)).outputs.position.x
+
+    assert np.all(trace(None) == expected)
+    assert np.any(trace(42) != expected)
+    assert np.all(trace(42) == trace(42))
+    assert np.any(trace(42) != trace(43))
+
+
+def test_rayfunction_from_pupil_vertices_draws_the_pupil_at_every_field_point() -> None:
+    """
+    A seeded pupil position is drawn afresh at every field position, so
+    that no two spots share where the edge of an aperture falls between
+    their rays.
+    """
+    system = _system_round_pupil()
+    axis = "field"
+
+    rays = system.rayfunction_from_pupil_vertices(
+        field=na.Cartesian2dVectorArray(
+            x=na.linspace(-0.5, 0.5, axis=axis, num=3),
+            y=0,
+        ),
+        pupil=_grid_vertices("pupil", num=11, span=5.5) * u.mm,
+        normalized_pupil=False,
+        seed=0,
+    )
+    pupil = rays.inputs.pupil.x
+
+    assert axis in pupil.shape
+    assert np.any(pupil[{axis: 0}] != pupil[{axis: 1}])
+
+
+def test_rayfunction_from_pupil_vertices_scales_with_the_irradiance() -> None:
+    """
+    The rays carry the irradiance times the area of their pupil cells, times
+    the throughput of the system unless the efficiency is skipped.
+    """
+    system = _system_round_pupil(material=_HalfMirror())
+    irradiance = 3 * u.erg / u.s / u.cm**2
+    kwargs = dict(
+        pupil=_grid_vertices("pupil", num=11, span=5.5) * u.mm,
+        normalized_pupil=False,
+    )
+
+    area = system.rayfunction_from_pupil_vertices(
+        efficiency=False,
+        **kwargs,
+    ).outputs.intensity
+    result = system.rayfunction_from_pupil_vertices(
+        intensity=irradiance,
+        **kwargs,
+    ).outputs.intensity
+
+    assert np.allclose(area, 1 * u.mm**2)
+    assert na.unit_normalized(result).is_equivalent(u.erg / u.s)
+    assert np.allclose(result, irradiance * area / 2)
 
 
 def test_area_effective_ignores_field_outside_the_field_of_view():
