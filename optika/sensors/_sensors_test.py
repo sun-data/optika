@@ -219,10 +219,12 @@ class AbstractTestAbstractImagingSensor(
         covariance, is the sum of the variance spread by
         :meth:`kernel_variance`,
         and the noise of different pixels is correlated only positively.
+        The axes of the kernel must be named differently from those of a
+        direction which varies over the pixel grid.
         """
         wavelength = 304 * u.AA
-        axis = (a.axis_pixel.x, a.axis_pixel.y)
-        result = a.kernel_covariance(wavelength)
+        axis = _axis_kernel
+        result = a.kernel_covariance(wavelength, *axis)
         assert isinstance(result, na.FunctionArray)
         outputs = result.outputs
         assert outputs.unit.is_equivalent(u.electron**2 / u.photon)
@@ -230,8 +232,18 @@ class AbstractTestAbstractImagingSensor(
 
         num = outputs.shape[axis[0]]
         center = outputs[{axis[0]: num // 2, axis[1]: num // 2}]
-        variance = a.kernel_variance(wavelength).outputs.sum(axis)
+        variance = a.kernel_variance(wavelength, *axis).outputs.sum(axis)
         assert np.allclose(center, variance, rtol=1e-6)
+
+        # the axes of the kernel must not be axes of the direction
+        angle = na.linspace(0, 20, axis=a.axis_pixel.x, num=3) * u.deg
+        with pytest.raises(ValueError, match="axes of the kernel"):
+            a.kernel_covariance(
+                wavelength,
+                a.axis_pixel.x,
+                a.axis_pixel.y,
+                direction=np.cos(angle),
+            )
 
     @pytest.mark.parametrize("integrate", [False, True])
     def test_expose_transposed(

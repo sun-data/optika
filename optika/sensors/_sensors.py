@@ -576,6 +576,8 @@ class AbstractImagingSensor(
     def kernel_covariance(
         self,
         wavelength: u.Quantity | na.AbstractScalar,
+        axis_x: str,
+        axis_y: str,
         direction: float | na.AbstractScalar = 1,
         num: None | int = None,
     ) -> na.FunctionArray[na.Cartesian2dVectorArray, na.AbstractScalar]:
@@ -593,13 +595,20 @@ class AbstractImagingSensor(
         pixel gives the covariance of the noise of a uniformly illuminated
         image, without the read noise,
         and dividing it by its center gives the correlation coefficient.
-        The axes of the kernel have the names of the axes of the pixel grid,
-        :attr:`axis_pixel`, and it is centered on zero offset.
+        It is centered on zero offset,
+        and its axes must be named differently from the axes of the pixel
+        grid, as in :meth:`kernel`.
 
         Parameters
         ----------
         wavelength
             The vacuum wavelength of the absorbed photons.
+        axis_x
+            The name of the axis of the kernel along the horizontal axis of
+            the pixel grid, as in :meth:`kernel`.
+        axis_y
+            The name of the axis of the kernel along the vertical axis of the
+            pixel grid, as in :meth:`kernel`.
         direction
             The cosine of the refracted angle inside the light-sensitive
             region, as produced by :meth:`collect`.
@@ -613,10 +622,17 @@ class AbstractImagingSensor(
             and a :class:`ValueError` is raised if that takes more than 101
             pixels, which usually means that a width is in the wrong unit.
         """
+        self._check_axis_kernel(
+            axis_x=axis_x,
+            axis_y=axis_y,
+            wavelength=wavelength,
+            direction=direction,
+        )
+
         return self.material.kernel_covariance(
             wavelength=wavelength,
-            axis_x=self.axis_pixel.x,
-            axis_y=self.axis_pixel.y,
+            axis_x=axis_x,
+            axis_y=axis_y,
             direction=direction,
             width_pixel=self.width_pixel,
             num=num,
