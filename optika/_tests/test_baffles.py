@@ -1,4 +1,5 @@
 import pathlib
+import sys
 import ezdxf
 import numpy as np
 import pytest
@@ -412,3 +413,10 @@ def test_to_dxf_opening_past_the_edge(tmp_path: pathlib.Path):
         baffle.to_dxf(file=file, unit=u.mm)
     baffle.replace(outline=None).to_dxf(file=file, unit=u.mm)
     assert len(_polylines(file)) == 1
+
+
+def test_without_shapely(monkeypatch: pytest.MonkeyPatch):
+    """Without shapely installed, the error says how to install it."""
+    monkeypatch.setitem(sys.modules, "shapely", None)
+    with pytest.raises(ImportError, match=r"pip install optika\[baffles\]"):
+        _baffle.cut_beam(_system, **_kwargs_samples).cutouts

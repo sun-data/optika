@@ -4,16 +4,19 @@ Plates placed across the beam of an optical system to block stray light.
 The openings of each plate are sized by the light which has to pass through it.
 """
 
-from typing import Any, Self, Sequence
+from typing import Any, Self, Sequence, TYPE_CHECKING
+import types
 import dataclasses
 import numpy as np
 import numpy.typing as npt
 import matplotlib.axes
-import shapely
 import astropy.units as u
 import named_arrays as na
 import optika
 from ezdxf.addons.r12writer import R12FastStreamWriter
+
+if TYPE_CHECKING:
+    import shapely
 
 __all__ = [
     "Baffle",
@@ -33,10 +36,27 @@ of rounding, and much less than any plate can be cut to.
 """
 
 
+def _shapely() -> types.ModuleType:
+    """
+    Import :mod:`shapely`, which joins the openings of a baffle.
+
+    It is an optional dependency, since only baffles need it, so it is
+    imported where it is used instead of with this package.
+    """
+    try:
+        import shapely
+    except ImportError as error:
+        raise ImportError(
+            "the openings of a baffle are joined with shapely, which is not "
+            "installed. Install it with `pip install optika[baffles]`"
+        ) from error
+    return shapely
+
+
 def _polygon(
     vertices: na.AbstractCartesian3dVectorArray,
     axis: str,
-) -> shapely.Geometry:
+) -> "shapely.Geometry":
     """
     Convert the vertices of one convex outline to a :mod:`shapely` geometry.
 
@@ -50,6 +70,7 @@ def _polygon(
     axis
         The axis along which the vertices vary.
     """
+    shapely = _shapely()
     xy = _coordinates(vertices, axis)
     return shapely.MultiPoint(xy[np.isfinite(xy).all(axis=~0)]).convex_hull
 
@@ -104,7 +125,7 @@ def _aperture(
     )
 
 
-def _buffer(polygon: shapely.Geometry, distance: float) -> shapely.Geometry:
+def _buffer(polygon: "shapely.Geometry", distance: float) -> "shapely.Geometry":
     """
     Move the edges of a polygon outward, or inward if `distance` is negative,
     keeping its corners sharp.
@@ -119,7 +140,7 @@ def _buffer(polygon: shapely.Geometry, distance: float) -> shapely.Geometry:
     distance
         How far to move the edges.
     """
-    return shapely.buffer(
+    return _shapely().buffer(
         polygon,
         distance=distance,
         cap_style="square",
@@ -478,6 +499,8 @@ class Baffle(
         Unlike those of :attr:`cutouts`, which all have to have the same number
         of vertices, none of these repeats a vertex.
         """
+        shapely = _shapely()
+
         polygons = []
         for beam in self.beams:
             vertices = beam.vertices.explicit
@@ -524,6 +547,7 @@ class Baffle(
         """
         if self.outline is None:
             return
+        shapely = _shapely()
         outline = shapely.Polygon(_coordinates(self.outline.wire(), axis="wire"))
         for ring in rings:
             if not outline.contains_properly(shapely.Polygon(ring)):
