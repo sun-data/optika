@@ -109,6 +109,42 @@ def absorption_effective(
     return 4 * np.pi * np.imag(n_substrate * direction_substrate) / wavelength
 
 
+def _direction_substrate(
+    direction: float | na.AbstractScalar,
+    n: complex | na.AbstractScalar,
+    n_substrate: complex | na.AbstractScalar,
+) -> float | na.AbstractScalar:
+    """
+    The cosine of the refracted angle inside the light-sensitive region,
+    given the cosine of the angle of incidence in the ambient medium.
+
+    The methods of the sensor materials are given the cosine inside the
+    light-sensitive region already,
+    and say so by passing the index of refraction of the light-sensitive
+    region as that of the ambient medium as well.
+    The direction is then returned as it is, since refracting it would change
+    nothing, and for a direction which varies from pixel to pixel it would
+    take about as long as the rest of the expected signal.
+
+    Parameters
+    ----------
+    direction
+        The cosine of the angle of incidence in the ambient medium.
+    n
+        The complex index of refraction of the ambient medium.
+    n_substrate
+        The complex index of refraction of the light-sensitive region.
+    """
+    if n is n_substrate:
+        return direction
+
+    return optika.materials.snells_law_scalar(
+        cos_incidence=direction,
+        index_refraction=n,
+        index_refraction_new=n_substrate,
+    )
+
+
 def transmittance(
     wavelength: u.Quantity | na.AbstractScalar,
     direction: float | na.AbstractScalar = 1,
@@ -1234,10 +1270,10 @@ def signal(
     if n_substrate is None:
         n_substrate = optika.chemicals.Chemical("Si").n(wavelength)
 
-    direction_substrate = optika.materials.snells_law_scalar(
-        cos_incidence=direction,
-        index_refraction=n,
-        index_refraction_new=n_substrate,
+    direction_substrate = _direction_substrate(
+        direction=direction,
+        n=n,
+        n_substrate=n_substrate,
     )
 
     absorption = absorption_effective(
@@ -1622,10 +1658,10 @@ def vmr_signal(
     if n_substrate is None:
         n_substrate = optika.chemicals.Chemical("Si").n(wavelength)
 
-    direction_substrate = optika.materials.snells_law_scalar(
-        cos_incidence=direction,
-        index_refraction=n,
-        index_refraction_new=n_substrate,
+    direction_substrate = _direction_substrate(
+        direction=direction,
+        n=n,
+        n_substrate=n_substrate,
     )
 
     absorption = absorption_effective(
@@ -1894,10 +1930,10 @@ def kernel_signal(
     if n_substrate is None:
         n_substrate = optika.chemicals.Chemical("Si").n(wavelength)
 
-    direction_substrate = optika.materials.snells_law_scalar(
-        cos_incidence=direction,
-        index_refraction=n,
-        index_refraction_new=n_substrate,
+    direction_substrate = _direction_substrate(
+        direction=direction,
+        n=n,
+        n_substrate=n_substrate,
     )
 
     absorption = absorption_effective(

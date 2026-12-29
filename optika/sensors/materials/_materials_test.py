@@ -1101,6 +1101,31 @@ def test_signal_expected_blocks(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.parametrize(
+    argnames="direction",
+    argvalues=[
+        1,
+        na.linspace(0.5, 1, axis="pixel_x", num=5),
+        na.linspace(0.5, 1, axis="pixel_x", num=5) + 0.1j,
+    ],
+)
+def test_direction_substrate(direction: complex | na.AbstractScalar) -> None:
+    """
+    A direction which is given with the index of refraction of the
+    light-sensitive region as that of the ambient medium is returned as it is,
+    which is what refracting it between two media of the same index gives.
+    """
+    materials = optika.sensors.materials._materials
+    n = optika.chemicals.Chemical("Si").n(304 * u.AA)
+
+    result = materials._direction_substrate(direction, n=n, n_substrate=n)
+    expected = materials._direction_substrate(direction, n=n, n_substrate=1 * n)
+
+    assert result is direction
+    assert expected is not direction
+    assert np.allclose(result, expected)
+
+
+@pytest.mark.parametrize(
     argnames="kind",
     argvalues=["smooth", "linear"],
 )
