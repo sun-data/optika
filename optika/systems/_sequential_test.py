@@ -1840,10 +1840,11 @@ def test_rayfunction_from_pupil_vertices_physical_does_not_solve_for_the_stops(
         normalized_pupil=False,
     )
 
-    def fail(*args: Any, **kwargs: Any) -> None:
-        raise AssertionError("the stops were solved for")
-
-    monkeypatch.setattr(type(system), "_stops_and_pupil_fit", fail)
+    monkeypatch.setattr(
+        type(system),
+        "_stops_and_pupil_fit",
+        unittest.mock.Mock(side_effect=AssertionError("the stops were solved for")),
+    )
 
     result = system.rayfunction_from_pupil_vertices(pupil=pupil, **kwargs)
     expected = system.rayfunction(pupil=pupil.cell_centers(axis), **kwargs)
