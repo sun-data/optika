@@ -48,6 +48,8 @@ Features
   scenes without raytracing each one
 * Spherical, conical, and toroidal surface sag profiles
 * Circular, rectangular, and polygonal apertures
+* Baffles with openings cut to fit the beam of a system, and drawings of them
+  to make them from
 * Support for mirrors and arbitrary multilayer coatings
 * Refractive materials with Sellmeier dispersion (e.g. N-BK7, F2) or
   tabulated optical constants (e.g. MgF2, CaF2)

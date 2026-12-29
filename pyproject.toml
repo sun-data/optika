@@ -25,8 +25,12 @@ dependencies = [
 dynamic = ["version"]
 
 [project.optional-dependencies]
+baffles = [
+    "shapely~=2.1",
+]
 test = [
     "pytest",
+    "shapely~=2.1",
 ]
 doc = [
     "pytest",
@@ -40,6 +44,7 @@ doc = [
     "nbsphinx",
     "sphinx-codeautolink",
     "sphinx-favicon",
+    "shapely~=2.1",
 ]
 
 [project.urls]

@@ -3232,31 +3232,160 @@ class AbstractSequentialSystem(
         surfaces = self.surfaces_all
         transformation = surfaces[index].transformation
 
-        def hull(
-            rays: optika.rays.AbstractRayVectorArray,
-            axis: tuple[str, ...],
-        ) -> na.AbstractCartesian2dVectorArray:
-            """
-            The convex hull of the points where the given rays, traced through
-            every surface of the system, cross the surface at `index`, in its
-            local coordinates, keeping only those which reach the end.
-
-            Parameters
-            ----------
-            rays
-                The rays, accumulated along :attr:`axis_surface`.
-            axis
-                The axes along which the rays of a single beam vary.
-            """
+        points = []
+        for rays, axis in self._rays_beam(
+            surfaces=surfaces,
+            wavelength=wavelength,
+            samples_field_stop=samples_field_stop,
+            samples_pupil_stop=samples_pupil_stop,
+        ):
             position = rays.position[{self.axis_surface: index}]
             if transformation is not None:
                 position = transformation.inverse(position)
-            return na.geometry.convex_hull(
-                points=position.xy,
-                axis=axis,
-                where=rays.unvignetted[{self.axis_surface: ~0}],
-            )
+            where = rays.unvignetted[{self.axis_surface: ~0}]
+            points.append((position.xy, axis, where))
 
+        return self._outline_beam(points)
+
+    def beam_section(
+        self,
+        transformation: None | na.transformations.AbstractTransformation = None,
+        wavelength: None | u.Quantity | na.AbstractScalar = None,
+        samples_field_stop: int = 401,
+        samples_pupil_stop: int = 401,
+    ) -> optika.apertures.PolygonalAperture:
+        """
+        The outline of the beam where it crosses a plane, for each leg of its
+        path through this system: the convex hull of the points where the
+        light which reaches the end of the system crosses the plane on its way
+        from one surface to the next.
+
+        This is what a plate placed across the beam, such as a
+        :class:`~optika.baffles.Baffle`, has to leave open.  Where the path of
+        the light folds back on itself, the beam crosses the same plane
+        several times, and each crossing is a leg of its own with its own
+        outline.
+
+        The outline is the hull of the same rays that :meth:`beam_footprint`
+        is made of, and is as sharp.
+
+        Light from an object at infinity comes from all the way upstream, so
+        the first leg crosses any plane upstream of the first surface.
+        A leg which runs against the light, to a surface placed upstream of
+        the one before it, is not a place the light goes, so it crosses
+        nothing, and neither does the start of the leg after it, up to where
+        the light was before it ran backward.
+
+        Parameters
+        ----------
+        transformation
+            The transformation from the coordinates of the plane, where it is
+            :math:`z=0`, to the global coordinates.
+            If :obj:`None` (the default), the plane is :math:`z=0` in global
+            coordinates.
+        wavelength
+            The wavelengths of the beam.
+            If :obj:`None` (the default), ``self.grid_input.wavelength``
+            is used.
+        samples_field_stop
+            The number of points along the edge of the field stop,
+            see :meth:`beam_footprint`.
+        samples_pupil_stop
+            The number of points along the edge of the pupil stop,
+            see :meth:`beam_footprint`.
+
+        Returns
+        -------
+            The outlines of the beam, in the coordinates of the plane.
+            They vary along :attr:`axis_surface`, which here has one element
+            fewer than there are surfaces, since its :math:`i`-th element is
+            the leg from the :math:`i`-th surface in :attr:`surfaces_all` to
+            the next.  The vertices of each vary along an axis named
+            ``vertex``, and every other axis is that of the result of
+            :meth:`beam_footprint`.  The vertices of the outline of a leg
+            which does not cross the plane are all NaN.
+        """
+        axis_surface = self.axis_surface
+
+        points = []
+        for rays, axis in self._rays_beam(
+            surfaces=self.surfaces_all,
+            wavelength=wavelength,
+            samples_field_stop=samples_field_stop,
+            samples_pupil_stop=samples_pupil_stop,
+        ):
+            where = rays.unvignetted[{axis_surface: ~0}]
+
+            if transformation is not None:
+                rays = transformation.inverse(rays)
+
+            before = {axis_surface: slice(None, ~0)}
+            after = {axis_surface: slice(1, None)}
+            direction = rays.direction[before]
+            position = rays.position[after]
+
+            # how far upstream each leg starts of the surface it ends on,
+            # which is negative if the leg runs against the light
+            length = (position - rays.position[before]) @ direction
+            if self.object_is_at_infinity:
+                index = na.arange(0, na.shape(length)[axis_surface], axis=axis_surface)
+                length = np.where(index == 0, np.inf * length.unit, length)
+
+            # A leg which runs against the light ends upstream of where the
+            # light is, so the leg after it starts there, and the light is on
+            # that leg only once it has made up the difference.
+            lengths = []
+            behind = 0 * length.unit
+            for i in range(na.shape(length)[axis_surface]):
+                length_i = length[{axis_surface: i}] + behind
+                behind = np.minimum(length_i, 0 * length.unit)
+                lengths.append(length_i)
+            length = na.stack(lengths, axis=axis_surface)
+
+            # how far upstream the plane is of the surface each leg ends on,
+            # which is not a number, or infinite, for a ray along the plane
+            with np.errstate(divide="ignore", invalid="ignore"):
+                distance = position.z / direction.z
+                crossing = position - distance * direction
+
+            # a plane through a surface is at the end of two legs, to within
+            # rounding, and crosses both of them
+            rounding = 1 * u.nm
+            where = where & (-rounding <= distance) & (distance <= length + rounding)
+            where = where & np.isfinite(distance)
+            points.append((crossing.xy, axis, where))
+
+        return self._outline_beam(points)
+
+    def _rays_beam(
+        self,
+        surfaces: list[optika.surfaces.AbstractSurface],
+        wavelength: None | u.Quantity | na.AbstractScalar,
+        samples_field_stop: int,
+        samples_pupil_stop: int,
+    ) -> list[tuple[optika.rays.RayVectorArray, tuple[str, ...]]]:
+        """
+        The two sets of rays that :meth:`beam_footprint` and
+        :meth:`beam_section` outline the beam with.
+
+        Each is in global coordinates, accumulated along
+        :attr:`axis_surface`, and comes with the axes along which the rays of
+        a single beam vary.
+
+        Parameters
+        ----------
+        surfaces
+            The surfaces of this system, as :attr:`surfaces_all` gives them,
+            which the caller has already built.
+        wavelength
+            The wavelengths of the beam, see :meth:`beam_footprint`.
+        samples_field_stop
+            The number of points along the edge of the field stop,
+            see :meth:`beam_footprint`.
+        samples_pupil_stop
+            The number of points along the edge of the pupil stop,
+            see :meth:`beam_footprint`.
+        """
         rays_grid = self._raytrace(
             surfaces=surfaces,
             wavelength=wavelength,
@@ -3288,28 +3417,49 @@ class AbstractSequentialSystem(
             efficiency=False,
         ).outputs
 
-        # The hull of both sets of rays is the hull of the vertices of the
-        # hull of each.  Vertices which are not a number, of a hull which no
-        # ray reaches, are left out of it.
-        hulls = [
-            hull(rays_edge, self.axis_stops),
-            hull(rays_grid, self.axis_field_ + self.axis_pupil_),
+        return [
+            (rays_edge, self.axis_stops),
+            (rays_grid, self.axis_field_ + self.axis_pupil_),
         ]
+
+    @staticmethod
+    def _outline_beam(
+        points: list[
+            tuple[na.AbstractCartesian2dVectorArray, tuple[str, ...], na.AbstractScalar]
+        ],
+    ) -> optika.apertures.PolygonalAperture:
+        """
+        The convex hull of several sets of points taken together.
+
+        The hull of all the sets is the hull of the vertices of the hull of
+        each.  Vertices which are not a number, of a hull which no ray
+        reaches, are left out of it.
+
+        Parameters
+        ----------
+        points
+            The sets of points, each with the axes along which the points of a
+            single beam vary, and which of the points are part of the beam.
+        """
         axis = "vertex"
+        hulls = [
+            na.geometry.convex_hull(points=p, axis=axis_points, where=where)
+            for p, axis_points, where in points
+        ]
         shape = na.broadcast_shapes(
             *[{a: n for a, n in na.shape(h).items() if a != axis} for h in hulls]
         )
         hulls = [h.broadcast_to(shape | {axis: na.shape(h)[axis]}) for h in hulls]
-        hull_all = na.geometry.convex_hull(
+        hull = na.geometry.convex_hull(
             points=np.concatenate(hulls, axis=axis),
             axis=axis,
         )
 
         return optika.apertures.PolygonalAperture(
             vertices=na.Cartesian3dVectorArray(
-                x=hull_all.x,
-                y=hull_all.y,
-                z=0 * hull_all.x,
+                x=hull.x,
+                y=hull.y,
+                z=0 * hull.x,
             ),
         )
 
