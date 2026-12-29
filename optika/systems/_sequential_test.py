@@ -5787,6 +5787,33 @@ def test_denormalize_polar_interpolates_the_rings_in_polar_coordinates():
     assert np.allclose(result.y, radius * np.sin(angle))
 
 
+def test_denormalize_polar_annular_sector():
+    """An open arc has its center away from the mean of its samples."""
+    axis = "_edge"
+    angle = na.linspace(160, 200, axis=axis, num=21) * u.deg
+    center = na.Cartesian2dVectorArray(x=4, y=-3) * u.mm
+    radial = na.Cartesian2dVectorArray(x=np.cos(angle), y=np.sin(angle))
+    edge = np.concatenate(
+        [center + radial * (r * u.mm) for r in (75, 73)],
+        axis=axis,
+    )
+    normalized = na.Cartesian2dVectorArray(
+        x=na.linspace(-1, 1, axis="azimuth", num=201),
+        y=na.linspace(-1, 1, axis="radius", num=3),
+    )
+
+    result = optika.systems.AbstractSequentialSystem._denormalize_polar(
+        normalized=normalized,
+        edge=edge,
+        axis=axis,
+    )
+
+    angle = (180 + 20 * normalized.x) * u.deg
+    radius = (74 + normalized.y) * u.mm
+    assert np.allclose(result.x, center.x + radius * np.cos(angle))
+    assert np.allclose(result.y, center.y + radius * np.sin(angle))
+
+
 def test_coordinates_pupil_must_be_rectangular_or_polar():
     a = dataclasses.replace(_system_newtonian, coordinates_pupil="cylindrical")
     with pytest.raises(ValueError, match="coordinates_pupil"):

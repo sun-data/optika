@@ -2557,9 +2557,31 @@ class AbstractSequentialSystem(
         outer = edge[{axis: slice(None, num)}]
         inner = edge[{axis: slice(num, None)}]
 
-        # the last sample of each ring repeats the first, so it is left out
-        # of the center
+        # A closed ring repeats its first sample at the end. For an open
+        # sector the mean lies near the arc, far from the center of curvature.
         center = outer[{axis: slice(None, -1)}].mean(axis)
+        mean = outer.mean(axis)
+        p = outer - mean
+        xx = (p.x * p.x).mean(axis)
+        xy = (p.x * p.y).mean(axis)
+        yy = (p.y * p.y).mean(axis)
+        scale = xx + yy
+        gap = outer[{axis: -1}] - outer[{axis: 0}]
+        det = xx * yy - xy * xy
+        # Keep the original center for closed rings and degenerate arcs.
+        fit = (gap.length**2 > 1e-12 * scale) & (det > 1e-12 * scale**2)
+        if np.any(fit):
+            # Fit |p|^2 = 2 p . offset + constant by least squares. The
+            # constant drops out of both equations since p has zero mean.
+            det = np.where(fit, det, 1 * na.unit_normalized(det))
+            r2 = p.x**2 + p.y**2
+            xr = (p.x * r2).mean(axis)
+            yr = (p.y * r2).mean(axis)
+            offset = na.Cartesian2dVectorArray(
+                x=(yy * xr - xy * yr) / (2 * det),
+                y=(xx * yr - xy * xr) / (2 * det),
+            )
+            center = np.where(fit, mean + offset, center)
 
         # the position along the rings, in units of their samples, split into
         # the sample before it and the fraction of the way to the next
