@@ -961,8 +961,10 @@ def test_signal_expected_uncertain(
     """
     The expected signal of a model holding uncertain values is that of its
     nominal values, and each sample of its distribution is that of the
-    model with that sample,
-    including where the kernel is interpolated over the pixel grid.
+    model with that sample.
+    Where the kernel is interpolated over the pixel grid,
+    the nominal values and the samples share their nodes,
+    so they agree to within the tolerance of the interpolation instead.
     """
     axis_xy = ("pixel_x", "pixel_y")
     photons = na.random.uniform(0, 100, shape_random=dict(pixel_x=6, pixel_y=5))
@@ -994,11 +996,15 @@ def test_signal_expected_uncertain(
     result = signal(diffusion)
     assert isinstance(result, na.UncertainScalarArray)
     nominal = signal(diffusion.replace(thickness_depletion=7.55 * u.um))
-    assert np.allclose(result.nominal, nominal, rtol=1e-12)
+    if na.shape(direction):
+        tolerance = dict(atol=1e-6 * nominal.max().ndarray)
+    else:
+        tolerance = dict(rtol=1e-12)
+    assert np.allclose(result.nominal, nominal, **tolerance)
     for index, value in enumerate([6, 9] * u.um):
         sample = signal(diffusion.replace(thickness_depletion=value))
         distribution = result.distribution[dict(_distribution=index)]
-        assert np.allclose(distribution, sample, rtol=1e-12)
+        assert np.allclose(distribution, sample, **tolerance)
 
 
 @pytest.mark.parametrize(
@@ -1068,72 +1074,120 @@ def test_signal_expected_direction(
     assert np.allclose(result, expected, atol=1e-6 * expected.max().ndarray)
 
 
-def test_signal_expected_blocks(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    argnames="name",
+    argvalues=[
+        "thickness_implant",
+        "thickness_substrate",
+        "diffusion",
+        "width_pixel",
+        "cce_backsurface",
+    ],
+)
+def test_signal_expected_sensor_varies(name: str) -> None:
     """
-    A kernel which differs from pixel to pixel,
-    for a wavelength and a model of diffusion which vary over the pixel grid,
-    is the same when it is computed one pixel at a time.
+    The expected signal with diffusion needs a sensor which is the same in
+    every pixel, since only the absorption coefficient of the photons is
+    interpolated across the pixel grid.
     """
-    axis_xy = ("pixel_x", "pixel_y")
-    shape = dict(pixel_x=5, pixel_y=4)
-    wavelength = na.linspace(300, 310, axis="pixel_x", num=5) * u.AA
-    wavelength = wavelength + na.linspace(0, 1, axis="pixel_y", num=4) * u.AA
-    thickness_depletion = na.linspace(7, 8, axis="pixel_x", num=5) * u.um
-
+    ramp = na.linspace(1, 1.1, axis="pixel_x", num=5)
     kwargs = dict(
-        photons_expected=na.random.uniform(0, 100, shape_random=shape) * u.photon,
-        wavelength=wavelength,
-        absorbance=1,
-        method="expected",
-        axis_xy=axis_xy,
+        thickness_implant=1000 * u.AA,
         thickness_substrate=14 * u.um,
         diffusion=optika.sensors.diffusion.SlabDiffusionModel(
-            thickness_depletion=thickness_depletion,
+            thickness_depletion=7 * u.um,
         ),
         width_pixel=8 * u.um,
+        cce_backsurface=0.2,
     )
+    if name == "diffusion":
+        kwargs[name] = optika.sensors.diffusion.SlabDiffusionModel(
+            thickness_depletion=7 * u.um * ramp,
+        )
+    else:
+        kwargs[name] = kwargs[name] * ramp
 
-    expected = optika.sensors.signal(**kwargs)
-    monkeypatch.setattr(optika.sensors.materials._materials, "_size_kernel_max", 1)
-    result = optika.sensors.signal(**kwargs)
-
-    assert np.allclose(result, expected, rtol=1e-12)
+    with pytest.raises(ValueError, match=f"`{name}` must not vary"):
+        optika.sensors.signal(
+            photons_expected=na.random.uniform(
+                low=0,
+                high=100,
+                shape_random=dict(pixel_x=5, pixel_y=4),
+            )
+            * u.photon,
+            wavelength=304 * u.AA,
+            absorbance=1,
+            method="expected",
+            axis_xy=("pixel_x", "pixel_y"),
+            **kwargs,
+        )
 
 
 @pytest.mark.parametrize(
-    argnames="direction",
+    argnames="thickness_implant",
     argvalues=[
-        1,
-        na.linspace(0.5, 1, axis="pixel_x", num=5),
-        na.linspace(0.5, 1, axis="pixel_x", num=5) + 0.1j,
+        1500 * u.AA,
+        20 * u.um,
     ],
 )
-def test_direction_substrate(direction: complex | na.AbstractScalar) -> None:
+def test_gain(thickness_implant: u.Quantity) -> None:
     """
-    A direction which is given with the index of refraction of the
-    light-sensitive region as that of the ambient medium is returned as it is,
-    which is what refracting it between two media of the same index gives.
+    With diffusion, the electrons measured per absorbed photon are the
+    quantum yield times the average of the differential charge collection
+    efficiency over the depths at which photons are absorbed in the
+    light-sensitive region,
+    for a sensor which absorbs everything at its surface, one which absorbs
+    nothing, and an implant which is thicker than the region.
     """
     materials = optika.sensors.materials._materials
-    n = optika.chemicals.Chemical("Si").n(304 * u.AA)
+    wavelength = 304 * u.AA
+    thickness_substrate = 14 * u.um
+    cce_backsurface = 0.2
+    diffusion = optika.sensors.diffusion.SlabDiffusionModel(
+        thickness_depletion=7 * u.um,
+    )
+    absorption = na.ScalarArray(
+        ndarray=np.append(0, np.geomspace(1e-12, 1e3, num=31)) / u.um,
+        axes="absorption",
+    )
 
-    result = materials._direction_substrate(direction, n=n, n_substrate=n)
-    expected = materials._direction_substrate(direction, n=n, n_substrate=1 * n)
+    result = materials._gain(
+        wavelength=wavelength,
+        absorption=absorption,
+        thickness_implant=thickness_implant,
+        thickness_substrate=thickness_substrate,
+        diffusion=diffusion,
+        width_pixel=8 * u.um,
+        cce_backsurface=cce_backsurface,
+        temperature=300 * u.K,
+    )
 
-    assert result is direction
-    assert expected is not direction
-    assert np.allclose(result, expected)
+    def eta(depth: u.Quantity | na.AbstractScalar) -> na.AbstractScalar:
+        """The differential charge collection efficiency at a depth."""
+        slope = (1 - cce_backsurface) / thickness_implant
+        return np.minimum(cce_backsurface + slope * depth, 1)
+
+    expected = diffusion.average_depth(
+        function=eta,
+        absorption=absorption,
+        thickness_substrate=thickness_substrate,
+        depth_break=thickness_implant,
+    )
+    expected = expected * optika.sensors.quantum_yield_ideal(wavelength)
+
+    assert np.allclose(result, expected, rtol=1e-6)
 
 
 @pytest.mark.parametrize(
     argnames="kind",
-    argvalues=["smooth", "linear"],
+    argvalues=["smooth", "linear", "capped"],
 )
-def test_interpolate_kernel(kind: str) -> None:
+def test_interpolate_kernel(kind: str, monkeypatch: pytest.MonkeyPatch) -> None:
     """
-    Interpolating linearly between the nodes gives the kernel to within the
-    tolerance of its largest value for every element,
-    and a kernel which is linear needs no more than the first nodes.
+    Interpolating linearly between the evenly spaced nodes gives the kernel
+    to within the tolerance of its largest value for every element,
+    a kernel which is linear needs no more than the first nodes,
+    and no kernel is given more than the largest number of nodes.
     """
     materials = optika.sensors.materials._materials
     axis = materials._axis_interpolation
@@ -1142,38 +1196,39 @@ def test_interpolate_kernel(kind: str) -> None:
         ndarray=np.arange(1, 10).reshape(3, 3) * u.electron / u.photon,
         axes=axis_kernel,
     )
+    lower = na.ScalarArray(np.array([-3, 0.5]), axes="element")
 
-    def kernel(position: na.AbstractScalar) -> na.AbstractScalar:
-        """A kernel which varies with the position along the interpolation."""
+    def kernel(fraction: na.AbstractScalar) -> na.AbstractScalar:
+        """A kernel which varies with the fraction of the way between the nodes."""
+        position = lower + 4 * fraction
         if kind == "linear":
             return (1 + position) * weight
         return np.exp(-np.square(position)) * weight
 
-    lower = na.ScalarArray(np.array([-3, 0.5]), axes="element")
-    upper = lower + 4
+    if kind == "capped":
+        monkeypatch.setattr(materials, "_num_interpolation_kernel_max", 12)
 
-    nodes, table = materials._interpolate_kernel(
+    table = materials._interpolate_kernel(
         kernel=kernel,
-        lower=lower,
-        upper=upper,
         axis_kernel=axis_kernel,
     )
 
-    num = materials._num_interpolation_kernel
+    num = table.shape[axis]
     if kind == "linear":
-        assert nodes.shape[axis] == num
+        assert num == materials._num_interpolation_kernel
+    if kind == "capped":
+        assert num == 12
+        return
 
-    position = lower + (upper - lower) * na.linspace(0, 1, axis="p", num=1001)
-    exact = kernel(position).ndarray_aligned(("element", "p") + axis_kernel)
-    nodes = nodes.ndarray_aligned(("element", axis))
+    fraction = na.linspace(0, 1, axis="p", num=1001)
+    exact = kernel(fraction).ndarray_aligned(("element", "p") + axis_kernel)
     table = table.ndarray_aligned(("element", axis) + axis_kernel)
-    position = position.ndarray_aligned(("element", "p"))
     for e in range(lower.shape["element"]):
         for a in range(3):
             for b in range(3):
                 interpolated = np.interp(
-                    position[e],
-                    nodes[e],
+                    fraction.ndarray,
+                    np.linspace(0, 1, num),
                     table[e, :, a, b].value,
                 )
                 error = np.abs(interpolated - exact[e, :, a, b].value)

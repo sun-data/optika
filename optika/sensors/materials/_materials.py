@@ -32,7 +32,7 @@ from ..diffusion._models import (
     _check_num,
     _indices_kernel,
 )
-from ..diffusion._quadrature import _num_gauss_legendre, _optical_depth_min
+from ..diffusion._quadrature import _absorption_positive
 from ._blur import _blur, _axis_interpolation
 
 __all__ = [
@@ -107,42 +107,6 @@ def absorption_effective(
     :math:`\cos\theta_2` is its (complex) refracted cosine.
     """
     return 4 * np.pi * np.imag(n_substrate * direction_substrate) / wavelength
-
-
-def _direction_substrate(
-    direction: float | na.AbstractScalar,
-    n: complex | na.AbstractScalar,
-    n_substrate: complex | na.AbstractScalar,
-) -> float | na.AbstractScalar:
-    """
-    The cosine of the refracted angle inside the light-sensitive region,
-    given the cosine of the angle of incidence in the ambient medium.
-
-    The methods of the sensor materials are given the cosine inside the
-    light-sensitive region already,
-    and say so by passing the index of refraction of the light-sensitive
-    region as that of the ambient medium as well.
-    The direction is then returned as it is, since refracting it would change
-    nothing, and for a direction which varies from pixel to pixel it would
-    take about as long as the rest of the expected signal.
-
-    Parameters
-    ----------
-    direction
-        The cosine of the angle of incidence in the ambient medium.
-    n
-        The complex index of refraction of the ambient medium.
-    n_substrate
-        The complex index of refraction of the light-sensitive region.
-    """
-    if n is n_substrate:
-        return direction
-
-    return optika.materials.snells_law_scalar(
-        cos_incidence=direction,
-        index_refraction=n,
-        index_refraction_new=n_substrate,
-    )
 
 
 def transmittance(
@@ -1270,10 +1234,10 @@ def signal(
     if n_substrate is None:
         n_substrate = optika.chemicals.Chemical("Si").n(wavelength)
 
-    direction_substrate = _direction_substrate(
-        direction=direction,
-        n=n,
-        n_substrate=n_substrate,
+    direction_substrate = optika.materials.snells_law_scalar(
+        cos_incidence=direction,
+        index_refraction=n,
+        index_refraction_new=n_substrate,
     )
 
     absorption = absorption_effective(
@@ -1283,37 +1247,20 @@ def signal(
     )
 
     if method == "expected":
-        photons = absorbance * photons_expected.to(u.ph)
-
-        if _spreads(diffusion, width_pixel):
-            if axis_xy is None:
-                raise ValueError("`axis_xy` must be given with `diffusion`.")
-            return _spread(
-                values=photons,
-                wavelength=wavelength,
-                absorption=absorption,
-                thickness_implant=thickness_implant,
-                thickness_substrate=thickness_substrate,
-                diffusion=diffusion,
-                width_pixel=width_pixel,
-                cce_backsurface=cce_backsurface,
-                temperature=temperature,
-                axis_xy=axis_xy,
-                wrap=wrap,
-                transpose=False,
-            )
-
-        iqy = quantum_yield_ideal(
+        return _spread(
+            values=absorbance * photons_expected.to(u.ph),
             wavelength=wavelength,
-            temperature=temperature,
-        )
-
-        cce = charge_collection_efficiency(
             absorption=absorption,
             thickness_implant=thickness_implant,
+            thickness_substrate=thickness_substrate,
+            diffusion=diffusion,
+            width_pixel=width_pixel,
             cce_backsurface=cce_backsurface,
+            temperature=temperature,
+            axis_xy=axis_xy,
+            wrap=wrap,
+            transpose=False,
         )
-        return iqy * cce * photons
 
     elif method == "monte-carlo":
 
@@ -1658,10 +1605,10 @@ def vmr_signal(
     if n_substrate is None:
         n_substrate = optika.chemicals.Chemical("Si").n(wavelength)
 
-    direction_substrate = _direction_substrate(
-        direction=direction,
-        n=n,
-        n_substrate=n_substrate,
+    direction_substrate = optika.materials.snells_law_scalar(
+        cos_incidence=direction,
+        index_refraction=n,
+        index_refraction_new=n_substrate,
     )
 
     absorption = absorption_effective(
@@ -1670,6 +1617,69 @@ def vmr_signal(
         direction_substrate=direction_substrate,
     )
 
+    return _vmr_signal(
+        wavelength=wavelength,
+        absorption=absorption,
+        thickness_implant=thickness_implant,
+        thickness_substrate=thickness_substrate,
+        diffusion=diffusion,
+        width_pixel=width_pixel,
+        cce_backsurface=cce_backsurface,
+        temperature=temperature,
+        shot=shot,
+        fano=fano,
+        pcc=pcc,
+    )
+
+
+def _vmr_signal(
+    wavelength: u.Quantity | na.AbstractScalar,
+    absorption: u.Quantity | na.AbstractScalar,
+    thickness_implant: u.Quantity | na.AbstractScalar,
+    thickness_substrate: u.Quantity | na.AbstractScalar,
+    diffusion: None | AbstractDiffusionModel,
+    width_pixel: (
+        None | u.Quantity | na.AbstractScalar | na.AbstractCartesian2dVectorArray
+    ),
+    cce_backsurface: u.Quantity | na.AbstractScalar,
+    temperature: u.Quantity | na.AbstractScalar,
+    shot: bool = True,
+    fano: bool = True,
+    pcc: bool = True,
+) -> na.AbstractScalar:
+    """
+    The body of :func:`vmr_signal`,
+    given the absorption coefficient per unit perpendicular depth.
+
+    Parameters
+    ----------
+    wavelength
+        The vacuum wavelength of the absorbed photons.
+    absorption
+        The absorption coefficient of the light-sensitive region,
+        per unit perpendicular depth.
+    thickness_implant
+        The thickness of the implant layer.
+    thickness_substrate
+        The thickness of the entire light-sensitive region of the device.
+    diffusion
+        A model of the lateral diffusion of charge in the sensor,
+        or :obj:`None` if charge does not diffuse.
+    width_pixel
+        The size of a single pixel on the sensor,
+        required if `diffusion` is given.
+    cce_backsurface
+        The differential charge collection efficiency on the back surface
+        of the sensor.
+    temperature
+        The temperature of the light-sensitive silicon layer.
+    shot
+        Whether to include shot noise in the result.
+    fano
+        Whether to include the Fano noise in the result.
+    pcc
+        Whether to include noise due to partial charge collection in the result.
+    """
     iqy = quantum_yield_ideal(
         wavelength=wavelength,
         temperature=temperature,
@@ -1930,10 +1940,10 @@ def kernel_signal(
     if n_substrate is None:
         n_substrate = optika.chemicals.Chemical("Si").n(wavelength)
 
-    direction_substrate = _direction_substrate(
-        direction=direction,
-        n=n,
-        n_substrate=n_substrate,
+    direction_substrate = optika.materials.snells_law_scalar(
+        cos_incidence=direction,
+        index_refraction=n,
+        index_refraction_new=n_substrate,
     )
 
     absorption = absorption_effective(
@@ -2027,6 +2037,67 @@ def _kernel_signal(
 
     num = diffusion._num_kernel(num, thickness_substrate, width_pixel)
 
+    collection = _kernel_collection(
+        absorption=absorption,
+        thickness_implant=thickness_implant,
+        thickness_substrate=thickness_substrate,
+        diffusion=diffusion,
+        width_pixel=width_pixel,
+        cce_backsurface=cce_backsurface,
+        axis_x=axis_x,
+        axis_y=axis_y,
+        num=num,
+    )
+
+    return na.FunctionArray(
+        inputs=_indices_kernel(num, axis_x, axis_y),
+        outputs=iqy * collection,
+    )
+
+
+def _kernel_collection(
+    absorption: u.Quantity | na.AbstractScalar,
+    thickness_implant: u.Quantity | na.AbstractScalar,
+    thickness_substrate: u.Quantity | na.AbstractScalar,
+    diffusion: AbstractDiffusionModel,
+    width_pixel: u.Quantity | na.AbstractScalar | na.AbstractCartesian2dVectorArray,
+    cce_backsurface: u.Quantity | na.AbstractScalar,
+    axis_x: str,
+    axis_y: str,
+    num: int,
+) -> na.AbstractScalar:
+    """
+    The fraction of the electrons created by an absorbed photon which is
+    collected by the pixel it is absorbed in and by each of the pixels
+    around it: the kernel of :func:`kernel_signal` without the quantum yield.
+
+    It depends on the wavelength of the photon and on its angle of incidence
+    only through the absorption coefficient.
+
+    Parameters
+    ----------
+    absorption
+        The absorption coefficient of the light-sensitive region,
+        per unit perpendicular depth.
+    thickness_implant
+        The thickness of the implant layer.
+    thickness_substrate
+        The thickness of the entire light-sensitive region of the device.
+    diffusion
+        A model of the lateral diffusion of charge in the sensor.
+    width_pixel
+        The size of a single pixel on the sensor.
+    cce_backsurface
+        The differential charge collection efficiency on the back surface
+        of the sensor.
+    axis_x
+        The name of the horizontal axis of the kernel.
+    axis_y
+        The name of the vertical axis of the kernel.
+    num
+        The number of pixels along each axis of the kernel.
+    """
+
     def integrand(depth: u.Quantity | na.AbstractScalar) -> na.AbstractScalar:
         eta = _cce_differential(
             depth=depth,
@@ -2046,16 +2117,11 @@ def _kernel_signal(
 
     # The integrand has a kink where the implant ends and the differential
     # CCE saturates, so the average is split there, as in `vmr_signal`.
-    result = diffusion.average_depth(
+    return diffusion.average_depth(
         function=integrand,
         absorption=absorption,
         thickness_substrate=thickness_substrate,
         depth_break=thickness_implant,
-    )
-
-    return na.FunctionArray(
-        inputs=_indices_kernel(num, axis_x, axis_y),
-        outputs=iqy * result,
     )
 
 
@@ -2091,24 +2157,59 @@ def _cce_differential(
     return np.minimum(n0 + (1 - n0) * az / aW, 1)
 
 
+_optical_depth_gain_min = 1e-7
+"""
+The smallest optical depth of the light-sensitive region at which
+:func:`_gain` evaluates the average over depth of the differential charge
+collection efficiency.
+"""
+
+
 def _gain(
     wavelength: u.Quantity | na.AbstractScalar,
     absorption: u.Quantity | na.AbstractScalar,
     thickness_implant: u.Quantity | na.AbstractScalar,
     thickness_substrate: u.Quantity | na.AbstractScalar,
     diffusion: None | AbstractDiffusionModel,
+    width_pixel: (
+        None | u.Quantity | na.AbstractScalar | na.AbstractCartesian2dVectorArray
+    ),
     cce_backsurface: u.Quantity | na.AbstractScalar,
     temperature: u.Quantity | na.AbstractScalar,
 ) -> na.AbstractScalar:
-    """
+    r"""
     The expected number of electrons measured per absorbed photon,
     the sum of the kernel of :func:`kernel_signal`.
 
-    Without diffusion this is the quantum yield times the result of
-    :func:`charge_collection_efficiency`,
-    and with it, the charge collection efficiency is averaged over the depth
-    at which photons are absorbed in the light-sensitive region instead,
-    as the kernel is.
+    If charge does not diffuse between pixels, this is the quantum yield
+    times the result of :func:`charge_collection_efficiency`,
+    which is for a light-sensitive region of unlimited thickness.
+
+    If it does, the differential charge collection efficiency of that
+    function, :math:`\eta(z)`, is averaged over the depths at which photons
+    are absorbed within the light-sensitive region instead, as the kernel is:
+
+    .. math::
+
+        \bar{\eta} = 1 - (1 - \eta_0) \frac{
+            1 - e^{-x} - \left[ 1 - (1 + x) e^{-x} \right] / \alpha W
+        }{
+            1 - e^{-\alpha T}
+        },
+        \qquad x = \alpha \min(W, T),
+
+    where :math:`\alpha` is the absorption coefficient,
+    :math:`W` is the thickness of the implant,
+    :math:`T` is the thickness of the light-sensitive region,
+    and :math:`\eta_0` is the differential charge collection efficiency on
+    the back surface.
+
+    This expression loses precision as the optical depth :math:`\alpha T`
+    vanishes, where the average has all but reached its limit for photons
+    absorbed uniformly in depth, which it differs from by less than a quarter
+    of the optical depth.
+    So it is evaluated at an optical depth of no less than
+    :obj:`_optical_depth_gain_min`.
 
     Parameters
     ----------
@@ -2124,6 +2225,9 @@ def _gain(
     diffusion
         A model of the lateral diffusion of charge in the sensor,
         or :obj:`None` if charge does not diffuse.
+    width_pixel
+        The size of a single pixel on the sensor,
+        or :obj:`None` if the sensor is not resolved into pixels.
     cce_backsurface
         The differential charge collection efficiency on the back surface
         of the sensor.
@@ -2135,7 +2239,7 @@ def _gain(
         temperature=temperature,
     )
 
-    if diffusion is None:
+    if not _spreads(diffusion, width_pixel):
         cce = charge_collection_efficiency(
             absorption=absorption,
             thickness_implant=thickness_implant,
@@ -2143,277 +2247,91 @@ def _gain(
         )
         return iqy * cce
 
-    def eta(depth: u.Quantity | na.AbstractScalar) -> na.AbstractScalar:
-        return _cce_differential(
-            depth=depth,
-            absorption=absorption,
-            thickness_implant=thickness_implant,
-            cce_backsurface=cce_backsurface,
-        )
-
-    cce = diffusion.average_depth(
-        function=eta,
-        absorption=absorption,
-        thickness_substrate=thickness_substrate,
-        depth_break=thickness_implant,
+    absorption = np.maximum(
+        absorption,
+        _optical_depth_gain_min / thickness_substrate,
     )
+    depth = np.minimum(thickness_implant, thickness_substrate)
+    x = (absorption * depth).to(u.dimensionless_unscaled).value
+    aW = (absorption * thickness_implant).to(u.dimensionless_unscaled).value
+    aT = (absorption * thickness_substrate).to(u.dimensionless_unscaled).value
 
-    return iqy * cce
+    lost = -np.expm1(-x) + (np.expm1(-x) + x * np.exp(-x)) / aW
+    lost = (1 - cce_backsurface) * lost / -np.expm1(-aT)
+
+    return iqy * (1 - lost)
 
 
 _num_interpolation_kernel = 9
 """
-The number of evenly spaced nodes the kernel of :func:`kernel_signal` is
+The number of evenly spaced nodes the kernel of :func:`_kernel_collection` is
 first interpolated between when the absorption coefficient varies from pixel
 to pixel, see :func:`_interpolate_kernel`.
 """
 
+_num_interpolation_kernel_max = 2**13 + 1
+"""The most nodes that :func:`_interpolate_kernel` interpolates between."""
+
 _tolerance_interpolation_kernel = 1e-6
 """
-The largest error of the interpolated kernel of :func:`kernel_signal`,
+The largest error of the interpolated kernel of :func:`_kernel_collection`,
 relative to the largest value of the kernel, see :func:`_interpolate_kernel`.
 """
-
-_num_halving_kernel_max = 10
-"""
-The most times an interval between the nodes of :func:`_interpolate_kernel`
-is halved.
-"""
-
-_size_kernel_max = 2**22
-"""
-The largest number of elements of the kernel of :func:`kernel_signal`,
-times the number of nodes on each interval of its average over depth,
-that :func:`_spread` evaluates at once, see :func:`_evaluate_blocks`.
-"""
-
-
-def _index(
-    a: Any,
-    index: dict[str, slice],
-) -> Any:
-    """
-    An argument of :func:`_kernel_signal` indexed along the axes of `index`
-    which it varies along.
-
-    Parameters
-    ----------
-    a
-        An array, which is indexed,
-        a model of diffusion, whose fields are indexed,
-        or a value without axes, which is returned unchanged.
-    index
-        A slice along each of some logical axes.
-    """
-    if isinstance(a, na.AbstractArray):
-        return a[index]
-    if isinstance(a, AbstractDiffusionModel):
-        return a.replace(
-            **{
-                field.name: _index(getattr(a, field.name), index)
-                for field in dataclasses.fields(a)
-                if field.init
-            }
-        )
-    return a
-
-
-def _evaluate_blocks(
-    function: Callable[..., na.AbstractScalar],
-    arrays: dict[str, Any],
-    size: int,
-) -> na.AbstractScalar:
-    """
-    A function of some arguments,
-    evaluated on blocks of their broadcast shape and put back together,
-    so that the number of elements of each block times `size` is at most
-    :obj:`_size_kernel_max`, unless the block is a single element.
-
-    The shape is halved along its longest axis until each block is small
-    enough.
-
-    Parameters
-    ----------
-    function
-        A function of the keyword arguments `arrays`,
-        whose result varies along every axis which they vary along.
-    arrays
-        The keyword arguments of `function`, each of which may be indexed by
-        :func:`_index`.
-    size
-        The number of elements `function` holds at once for each element of
-        the broadcast shape of `arrays`.
-    """
-    shape = na.broadcast_shapes(*(optika.shape(a) for a in arrays.values()))
-    if math.prod(shape.values()) * size <= _size_kernel_max:
-        return function(**arrays)
-
-    axis = max(shape, key=shape.__getitem__)
-    num = shape[axis]
-    if num == 1:
-        return function(**arrays)
-
-    blocks = [
-        _evaluate_blocks(
-            function=function,
-            arrays={name: _index(a, {axis: block}) for name, a in arrays.items()},
-            size=size,
-        )
-        for block in (slice(None, num // 2), slice(num // 2, None))
-    ]
-    return na.concatenate(blocks, axis=axis)
-
-
-def _any_except(
-    a: na.AbstractScalar,
-    axis: str,
-    num: int,
-) -> np.ndarray:
-    """
-    Whether an array of booleans is true anywhere at each index along one of
-    its logical axes, over its other axes and over the samples of an uncertain
-    array.
-
-    Parameters
-    ----------
-    a
-        An array of booleans, which may be uncertain.
-    axis
-        The logical axis to keep.
-    num
-        The number of indices along `axis`.
-    """
-    result = np.zeros(num, dtype=bool)
-    for b in (na.nominal(a), optika._util._distribution(a)):
-        b = na.as_named_array(b)
-        others = tuple(other for other in b.shape if other != axis)
-        if others:
-            b = b.any(axis=others)
-        result |= np.broadcast_to(b.ndarray_aligned((axis,)), (num,))
-    return result
-
-
-def _error_interpolation(
-    fraction: np.ndarray,
-    table: na.AbstractScalar,
-) -> na.AbstractScalar:
-    """
-    An estimate of the largest error of interpolating linearly between nodes
-    on each interval between them:
-    an eighth of the square of the width of the interval times the larger of
-    the second derivatives at its ends.
-
-    The second derivative at each node is estimated from it and its two
-    neighbors, and the first and last nodes take that of the node next to
-    them.
-    Unlike the error at the middle of an interval, this bound does not vanish
-    where the second derivative changes sign within the interval.
-
-    Parameters
-    ----------
-    fraction
-        The positions of at least three nodes, in increasing order.
-    table
-        The values at the nodes, along :obj:`_axis_interpolation`.
-    """
-    axis = _axis_interpolation
-    head = {axis: slice(None, -1)}
-    tail = {axis: slice(1, None)}
-
-    width = na.ScalarArray(np.diff(fraction), axes=axis)
-    slope = (table[tail] - table[head]) / width
-    curvature = 2 * (slope[tail] - slope[head]) / (width[tail] + width[head])
-    curvature = np.abs(curvature)
-    curvature = na.concatenate(
-        [
-            curvature[{axis: slice(None, 1)}],
-            curvature,
-            curvature[{axis: slice(-1, None)}],
-        ],
-        axis=axis,
-    )
-
-    return np.square(width) / 8 * np.maximum(curvature[head], curvature[tail])
 
 
 def _interpolate_kernel(
     kernel: Callable[[na.AbstractScalar], na.AbstractScalar],
-    lower: na.AbstractScalar,
-    upper: na.AbstractScalar,
     axis_kernel: tuple[str, str],
-) -> tuple[na.AbstractScalar, na.AbstractScalar]:
+) -> na.AbstractScalar:
     """
-    Nodes from `lower` to `upper` along :obj:`_axis_interpolation`,
-    and a kernel at each of them,
+    A kernel at nodes evenly spaced along :obj:`_axis_interpolation`,
     close enough together that interpolating linearly between them gives the
     kernel to within :obj:`_tolerance_interpolation_kernel` of its largest
     value.
 
-    The nodes start out as :obj:`_num_interpolation_kernel` evenly spaced
-    ones,
-    and every interval whose error, as estimated by
-    :func:`_error_interpolation`, is larger than the tolerance is halved,
-    until none is.
-    An interval is halved at most :obj:`_num_halving_kernel_max` times.
-
-    The nodes are at the same fractions of the way from `lower` to `upper`
-    for every element, so that they all have the same number,
-    and an interval is halved if the error is too large for any element or
-    for any sample of an uncertain kernel.
+    Interpolating linearly between nodes is off by at most an eighth of the
+    second difference of the values at the nodes,
+    so the kernel is first evaluated at :obj:`_num_interpolation_kernel`
+    nodes, and while that estimate of the error is above the tolerance for
+    any element, it is evaluated again at more nodes.
+    The estimate falls as the square of the spacing of the nodes,
+    so the number of intervals between the nodes is multiplied by the square
+    root of the estimate relative to the tolerance, and by a tenth more,
+    which usually leaves a single further evaluation.
+    The table never has more than :obj:`_num_interpolation_kernel_max` nodes.
 
     Parameters
     ----------
     kernel
-        The kernel as a function of the position along the axis of the
-        interpolation, along the axes of `axis_kernel`.
-    lower
-        The position of the first node.
-    upper
-        The position of the last node, at least `lower`.
+        A function which evaluates the kernel at the given fractions of the
+        way from the first node, at zero, to the last, at one.
+        The fractions vary along :obj:`_axis_interpolation`.
     axis_kernel
         The two logical axes of the kernel.
     """
     axis = _axis_interpolation
-    width = upper - lower
+    num = _num_interpolation_kernel
 
-    def evaluate(
-        fraction: np.ndarray,
-    ) -> tuple[na.AbstractScalar, na.AbstractScalar]:
-        """
-        The nodes at the given fractions of the way from `lower` to `upper`,
-        and the kernel at each of them.
-        """
-        nodes = lower + width * na.ScalarArray(fraction, axes=axis)
-        return nodes, kernel(nodes)
+    while True:
+        table = kernel(na.linspace(0, 1, axis=axis, num=num))
 
-    fraction = np.linspace(0, 1, _num_interpolation_kernel)
-    nodes, table = evaluate(fraction)
+        bend = table[{axis: slice(2, None)}] + table[{axis: slice(None, -2)}]
+        bend = np.abs(bend - 2 * table[{axis: slice(1, -1)}])
 
-    for _ in range(_num_halving_kernel_max):
         # the largest value of the kernel of each element
         peak = np.abs(table).max((axis,) + axis_kernel)
-        far = _any_except(
-            a=_error_interpolation(fraction, table)
-            > _tolerance_interpolation_kernel * peak,
-            axis=axis,
-            num=fraction.size - 1,
+
+        error = bend / (8 * _tolerance_interpolation_kernel * peak)
+        error = max(
+            float(na.as_named_array(function(error)).max().ndarray)
+            for function in (na.nominal, optika._util._distribution)
         )
-        if not far.any():
-            break
 
-        start = np.flatnonzero(far)
-        middle = (fraction[start] + fraction[start + 1]) / 2
-        nodes_middle, table_middle = evaluate(middle)
+        if error <= 1 or num >= _num_interpolation_kernel_max:
+            return table
 
-        # put the middles in among the nodes, in order
-        fraction = np.concatenate([fraction, middle])
-        order = np.argsort(fraction, kind="stable")
-        fraction = fraction[order]
-        order = {axis: na.ScalarArray(order, axes=axis)}
-        nodes = na.concatenate([nodes, nodes_middle], axis=axis)[order]
-        table = na.concatenate([table, table_middle], axis=axis)[order]
-
-    return nodes, table
+        num = math.ceil(1.1 * (num - 1) * math.sqrt(error)) + 1
+        num = min(num, _num_interpolation_kernel_max)
 
 
 def _spread(
@@ -2422,38 +2340,38 @@ def _spread(
     absorption: u.Quantity | na.AbstractScalar,
     thickness_implant: u.Quantity | na.AbstractScalar,
     thickness_substrate: u.Quantity | na.AbstractScalar,
-    diffusion: AbstractDiffusionModel,
-    width_pixel: u.Quantity | na.AbstractScalar | na.AbstractCartesian2dVectorArray,
+    diffusion: None | AbstractDiffusionModel,
+    width_pixel: (
+        None | u.Quantity | na.AbstractScalar | na.AbstractCartesian2dVectorArray
+    ),
     cce_backsurface: u.Quantity | na.AbstractScalar,
     temperature: u.Quantity | na.AbstractScalar,
-    axis_xy: tuple[str, str],
+    axis_xy: None | tuple[str, str],
     wrap: bool,
     transpose: bool,
 ) -> na.AbstractScalar:
     """
     The expected electrons measured in each pixel of a grid,
-    given the photons absorbed in each pixel,
-    spreading the electrons of each photon with the kernel of
-    :func:`kernel_signal`, or the transpose of this map.
+    given the photons absorbed in each pixel, or the transpose of this map.
 
-    The kernel of each pixel is the one for the absorption coefficient of the
-    photons absorbed in it.
+    If charge does not diffuse between pixels, each pixel keeps the electrons
+    of its own photons, and the map multiplies each value by the result of
+    :func:`_gain`, as its transpose does.
+
+    Otherwise the electrons of each photon are spread with the kernel of
+    :func:`kernel_signal`, which is the quantum yield of the photon times the
+    kernel of :func:`_kernel_collection` for its absorption coefficient.
+    So the quantum yield multiplies the photons in each pixel,
+    and the kernel of each pixel is the one for the absorption coefficient of
+    the photons absorbed in it.
     Computing a kernel for every pixel would cost as much as the number of
     pixels in the kernel times the number of nodes of the average over depth,
-    so if the absorption coefficient varies along axes which nothing else
-    varies along, such as the axes of the pixel grid when the angle of
-    incidence varies across the sensor,
-    the kernel is instead computed at nodes spanning the logarithm of the
-    optical depth of the light-sensitive region along those axes,
-    placed by :func:`_interpolate_kernel`,
+    so if the absorption coefficient varies along the axes of the pixel grid,
+    as it does when the angle of incidence or the wavelength varies across the
+    sensor,
+    the kernel is instead computed at nodes evenly spaced in the logarithm of
+    the absorption coefficient, placed by :func:`_interpolate_kernel`,
     and interpolated linearly in that logarithm for each pixel.
-
-    A kernel which varies along the axes of the pixel grid for another
-    reason, such as a wavelength which varies from pixel to pixel,
-    is computed for every pixel,
-    a block of pixels at a time by :func:`_evaluate_blocks`,
-    so that the average over depth does not hold the kernels of every pixel
-    at every depth at once.
 
     Parameters
     ----------
@@ -2470,16 +2388,22 @@ def _spread(
     thickness_substrate
         The thickness of the entire light-sensitive region of the device.
     diffusion
-        A model of the lateral diffusion of charge in the sensor.
+        A model of the lateral diffusion of charge in the sensor,
+        or :obj:`None` if charge does not diffuse.
     width_pixel
-        The size of a single pixel on the sensor.
+        The size of a single pixel on the sensor,
+        or :obj:`None` if the sensor is not resolved into pixels.
     cce_backsurface
         The differential charge collection efficiency on the back surface
         of the sensor.
     temperature
         The temperature of the light-sensitive silicon layer.
     axis_xy
-        The two logical axes of the pixel grid.
+        The two logical axes of the pixel grid, required if charge diffuses
+        between pixels.
+        The thicknesses, the model of diffusion, the size of a pixel, and
+        the charge collection efficiency on the back surface must not vary
+        along them.
     wrap
         If :obj:`False`, the charge which diffuses past the edge of the grid
         is lost.
@@ -2488,72 +2412,83 @@ def _spread(
     transpose
         Whether to apply the transpose of the map instead.
     """
-    axis_kernel = ("_kernel_x", "_kernel_y")
-
-    parameters = dict(
-        wavelength=wavelength,
+    sensor = dict(
         thickness_implant=thickness_implant,
         thickness_substrate=thickness_substrate,
         diffusion=diffusion,
         width_pixel=width_pixel,
         cce_backsurface=cce_backsurface,
-        temperature=temperature,
     )
-    shape = na.broadcast_shapes(*(optika.shape(p) for p in parameters.values()))
-    axis = tuple(a for a in na.shape(absorption) if a not in shape)
 
-    # every kernel has the same number of pixels, so that the kernels of
-    # different blocks and different nodes can be put together
+    if not _spreads(diffusion, width_pixel):
+        gain = _gain(
+            wavelength=wavelength,
+            absorption=absorption,
+            temperature=temperature,
+            **sensor,
+        )
+        return gain * values
+
+    if axis_xy is None:
+        raise ValueError("`axis_xy` must be given with `diffusion`.")
+
+    for name, value in sensor.items():
+        if set(axis_xy) & set(optika.shape(value)):
+            raise ValueError(
+                f"`{name}` must not vary along the axes of the pixel grid, "
+                f"{axis_xy}, got {optika.shape(value)}."
+            )
+
+    axis_kernel = ("_kernel_x", "_kernel_y")
     num = diffusion._num_kernel(None, thickness_substrate, width_pixel)
 
-    def kernel_block(**kwargs: Any) -> na.AbstractScalar:
-        """The kernel of :func:`kernel_signal` for a block of its arguments."""
-        return _kernel_signal(
-            **kwargs,
+    def kernel(absorption: u.Quantity | na.AbstractScalar) -> na.AbstractScalar:
+        """The kernel of :func:`_kernel_collection` for an absorption coefficient."""
+        return _kernel_collection(
+            absorption=absorption,
             axis_x=axis_kernel[0],
             axis_y=axis_kernel[1],
             num=num,
-        ).outputs
-
-    def kernel(absorption: u.Quantity | na.AbstractScalar) -> na.AbstractScalar:
-        """The kernel of :func:`kernel_signal` for an absorption coefficient."""
-        return _evaluate_blocks(
-            function=kernel_block,
-            arrays=parameters | dict(absorption=absorption),
-            size=num**2 * _num_gauss_legendre,
+            **sensor,
         )
+
+    axis = tuple(a for a in axis_xy if a in na.shape(absorption))
 
     if not axis:
         table = kernel(absorption)
-        interpolation = None
+        position = None
     else:
-        optical_depth = (absorption * thickness_substrate).to(u.dimensionless_unscaled)
-        position = np.log(np.maximum(optical_depth.value, _optical_depth_min))
+        absorption = _absorption_positive(absorption, thickness_substrate)
+        position = np.log(absorption.value)
+        lower = position.min(axis)
+        width = position.max(axis) - lower
 
-        def kernel_position(position: na.AbstractScalar) -> na.AbstractScalar:
+        def kernel_fraction(fraction: na.AbstractScalar) -> na.AbstractScalar:
             """
-            The kernel for the logarithm of the optical depth of the
-            light-sensitive region.
+            The kernel a fraction of the way from the smallest logarithm of
+            the absorption coefficient to the largest.
             """
-            return kernel(np.exp(position) / thickness_substrate)
+            return kernel(np.exp(lower + width * fraction) * absorption.unit)
 
-        nodes, table = _interpolate_kernel(
-            kernel=kernel_position,
-            lower=position.min(axis),
-            upper=position.max(axis),
-            axis_kernel=axis_kernel,
-        )
-        interpolation = (position, nodes)
+        table = _interpolate_kernel(kernel_fraction, axis_kernel)
+        position = (position - lower) / np.where(width > 0, width, 1)
 
-    return _blur(
-        values=values,
+    iqy = quantum_yield_ideal(
+        wavelength=wavelength,
+        temperature=temperature,
+    )
+
+    result = _blur(
+        values=values if transpose else iqy * values,
         kernel=table,
         axis_xy=axis_xy,
         axis_kernel=axis_kernel,
         wrap=wrap,
         transpose=transpose,
-        interpolation=interpolation,
+        position=position,
     )
+
+    return iqy * result if transpose else result
 
 
 @dataclasses.dataclass(eq=False, repr=False)
@@ -3452,33 +3387,23 @@ class AbstractBackIlluminatedSiliconSensorMaterial(
             c = astropy.constants.c
             photons = photons / (h * c / wavelength) * u.photon
 
+        photons = photons.to(u.ph)
+        arguments = self._arguments(wavelength, direction, width_pixel)
+
         if noise:
-            method = "monte-carlo"
-        else:
-            method = "expected"
+            return electrons_measured(
+                photons_absorbed=na.random.poisson(photons).astype(int),
+                axis_xy=axis_xy,
+                wrap=wrap,
+                **arguments,
+            )
 
-        # `direction` is the cosine of the refracted angle *inside* the substrate
-        # (computed by the sensor's `collect` method), so use equal ambient and
-        # substrate indices to make the Snell refraction inside `signal` a no-op
-        # while still computing the effective absorption with the correct index.
-        n_substrate = self._chemical.n(wavelength)
-
-        return signal(
-            photons_expected=photons,
-            wavelength=wavelength,
-            direction=direction,
-            n=n_substrate,
-            n_substrate=n_substrate,
-            absorbance=1,
-            thickness_implant=self.thickness_implant,
-            thickness_substrate=self.thickness_substrate,
-            diffusion=self.diffusion if width_pixel is not None else None,
-            width_pixel=width_pixel,
-            cce_backsurface=self.cce_backsurface,
-            temperature=self.temperature,
-            method=method,
+        return _spread(
+            values=photons,
             axis_xy=axis_xy,
             wrap=wrap,
+            transpose=False,
+            **arguments,
         )
 
     def photons_incident(
@@ -3527,36 +3452,29 @@ class AbstractBackIlluminatedSiliconSensorMaterial(
         ) = None,
         num: None | int = None,
     ) -> na.FunctionArray[na.Cartesian2dVectorArray, na.AbstractScalar]:
-        # `direction` is the cosine of the refracted angle *inside* the
-        # substrate (as passed to `signal`); pass ``n == n_substrate`` so
-        # `kernel_signal` uses it directly as the substrate direction.
-        n_substrate = self._chemical.n(wavelength)
-
-        return kernel_signal(
-            wavelength=wavelength,
+        return _kernel_signal(
             axis_x=axis_x,
             axis_y=axis_y,
-            direction=direction,
-            n=n_substrate,
-            n_substrate=n_substrate,
-            thickness_implant=self.thickness_implant,
-            thickness_substrate=self.thickness_substrate,
-            diffusion=self.diffusion if width_pixel is not None else None,
-            width_pixel=width_pixel,
-            cce_backsurface=self.cce_backsurface,
-            temperature=self.temperature,
             num=num,
+            **self._arguments(wavelength, direction, width_pixel),
         )
 
-    def _absorption(
+    def _arguments(
         self,
         wavelength: u.Quantity | na.AbstractScalar,
         direction: float | na.AbstractScalar,
-    ) -> na.AbstractScalar:
+        width_pixel: (
+            None | u.Quantity | na.AbstractScalar | na.AbstractCartesian2dVectorArray
+        ),
+    ) -> dict[str, Any]:
         """
-        The absorption coefficient per unit perpendicular depth,
-        given the cosine of the refracted angle inside the light-sensitive
-        region, as passed to :meth:`signal`.
+        The arguments which describe this material to the functions of this
+        module that are given the absorption coefficient,
+        such as :func:`_kernel_signal`.
+
+        The absorption coefficient follows from the cosine of the refracted
+        angle inside the light-sensitive region as it is,
+        so nothing is refracted again.
 
         Parameters
         ----------
@@ -3564,11 +3482,27 @@ class AbstractBackIlluminatedSiliconSensorMaterial(
             The vacuum wavelength of the absorbed photons.
         direction
             The cosine of the refracted angle inside the light-sensitive region.
+        width_pixel
+            The physical size of each pixel,
+            or :obj:`None` if the sensor is not resolved into pixels,
+            in which case charge does not diffuse.
         """
-        return absorption_effective(
+        diffusion = self.diffusion if width_pixel is not None else None
+        _check_diffusion(diffusion, self.thickness_substrate, width_pixel)
+
+        return dict(
             wavelength=wavelength,
-            n_substrate=self._chemical.n(wavelength),
-            direction_substrate=direction,
+            absorption=absorption_effective(
+                wavelength=wavelength,
+                n_substrate=self._chemical.n(wavelength),
+                direction_substrate=direction,
+            ),
+            thickness_implant=self.thickness_implant,
+            thickness_substrate=self.thickness_substrate,
+            diffusion=diffusion,
+            width_pixel=width_pixel,
+            cce_backsurface=self.cce_backsurface,
+            temperature=self.temperature,
         )
 
     def signal_transposed(
@@ -3582,38 +3516,12 @@ class AbstractBackIlluminatedSiliconSensorMaterial(
         axis_xy: None | tuple[str, str] = None,
         wrap: bool = False,
     ) -> na.AbstractScalar:
-        absorption = self._absorption(wavelength, direction)
-
-        if not _spreads(self.diffusion, width_pixel):
-            # each pixel keeps its own electrons, so the map is diagonal and
-            # its transpose is the gain itself
-            gain = _gain(
-                wavelength=wavelength,
-                absorption=absorption,
-                thickness_implant=self.thickness_implant,
-                thickness_substrate=self.thickness_substrate,
-                diffusion=None,
-                cce_backsurface=self.cce_backsurface,
-                temperature=self.temperature,
-            )
-            return electrons * gain
-
-        if axis_xy is None:
-            raise ValueError("`axis_xy` must be given with `width_pixel`.")
-
         return _spread(
             values=electrons,
-            wavelength=wavelength,
-            absorption=absorption,
-            thickness_implant=self.thickness_implant,
-            thickness_substrate=self.thickness_substrate,
-            diffusion=self.diffusion,
-            width_pixel=width_pixel,
-            cce_backsurface=self.cce_backsurface,
-            temperature=self.temperature,
             axis_xy=axis_xy,
             wrap=wrap,
             transpose=True,
+            **self._arguments(wavelength, direction, width_pixel),
         )
 
     def backproject(
@@ -3627,24 +3535,20 @@ class AbstractBackIlluminatedSiliconSensorMaterial(
         axis_xy: None | tuple[str, str] = None,
         wrap: bool = False,
     ) -> na.AbstractScalar:
-        spreads = _spreads(self.diffusion, width_pixel)
-        gain = _gain(
-            wavelength=wavelength,
-            absorption=self._absorption(wavelength, direction),
-            thickness_implant=self.thickness_implant,
-            thickness_substrate=self.thickness_substrate,
-            diffusion=self.diffusion if spreads else None,
-            cce_backsurface=self.cce_backsurface,
-            temperature=self.temperature,
-        )
+        arguments = self._arguments(wavelength, direction, width_pixel)
+        gain = _gain(**arguments)
 
-        transposed = self.signal_transposed(
-            electrons=electrons,
-            wavelength=wavelength,
-            direction=direction,
-            width_pixel=width_pixel,
+        if not _spreads(arguments["diffusion"], width_pixel):
+            # each pixel keeps its own electrons, so the transpose multiplies
+            # them by the gain, which leaves one division
+            return electrons / gain
+
+        transposed = _spread(
+            values=electrons,
             axis_xy=axis_xy,
             wrap=wrap,
+            transpose=True,
+            **arguments,
         )
 
         return transposed / np.square(gain)
@@ -3658,25 +3562,8 @@ class AbstractBackIlluminatedSiliconSensorMaterial(
             None | u.Quantity | na.AbstractScalar | na.AbstractCartesian2dVectorArray
         ) = None,
     ) -> na.AbstractScalar:
-        # `direction` is the cosine of the refracted angle *inside* the
-        # substrate (as passed to `signal`); pass ``n == n_substrate`` so
-        # `vmr_signal` uses it directly as the substrate direction. The
-        # variance-to-mean ratio then gives the variance per measured electron.
-        n_substrate = self._chemical.n(wavelength)
-
-        vmr = vmr_signal(
-            wavelength=wavelength,
-            direction=direction,
-            n=n_substrate,
-            n_substrate=n_substrate,
-            thickness_implant=self.thickness_implant,
-            thickness_substrate=self.thickness_substrate,
-            diffusion=self.diffusion if width_pixel is not None else None,
-            width_pixel=width_pixel,
-            cce_backsurface=self.cce_backsurface,
-            temperature=self.temperature,
-        )
-
+        # the variance-to-mean ratio gives the variance per measured electron
+        vmr = _vmr_signal(**self._arguments(wavelength, direction, width_pixel))
         return np.sqrt(vmr * electrons)
 
     def efficiency(

@@ -49,23 +49,16 @@ def _matrix(
 _rng = np.random.default_rng(0)
 _values = _rng.random((_num_w, _num_x, _num_y))
 _uniform = _rng.random((_num_w, _num_kernel_x, _num_kernel_y))
-_per_pixel = _rng.random((_num_w, _num_x, _num_y, _num_kernel_x, _num_kernel_y))
 _table = _rng.random((4, _num_w, _num_kernel_x, _num_kernel_y))
+# positions between the nodes, on a node, and beyond both ends of the nodes
 _position = _rng.random((_num_x, _num_y))
-_nodes = np.array([0, 0.3, 0.5, 1])
-_per_row = _rng.random((_num_w, _num_x, _num_kernel_x, _num_kernel_y))
-_table_column = _rng.random((4, _num_w, _num_y, _num_kernel_x, _num_kernel_y))
-_nodes_row = np.sort(_rng.random((_num_x, 4)), axis=-1)
+_position[0, :3] = -0.25, 1 / 3, 1.25
+_nodes = np.linspace(0, 1, 4)
 
 
 def _same(w: int, jx: int, jy: int) -> np.ndarray:
     """The kernel every pixel shares."""
     return _uniform[w]
-
-
-def _own(w: int, jx: int, jy: int) -> np.ndarray:
-    """The kernel of each pixel."""
-    return _per_pixel[w, jx, jy]
 
 
 def _interpolated(w: int, jx: int, jy: int) -> np.ndarray:
@@ -77,61 +70,16 @@ def _interpolated(w: int, jx: int, jy: int) -> np.ndarray:
     return result
 
 
-def _row(w: int, jx: int, jy: int) -> np.ndarray:
-    """The kernel every pixel of a row shares."""
-    return _per_row[w, jx]
-
-
-def _interpolated_column(w: int, jx: int, jy: int) -> np.ndarray:
-    """
-    The kernel of a pixel interpolated between the nodes of its row,
-    in the table of its column.
-    """
-    result = np.empty((_num_kernel_x, _num_kernel_y))
-    for a in range(_num_kernel_x):
-        for b in range(_num_kernel_y):
-            result[a, b] = np.interp(
-                _position[jx, jy],
-                _nodes_row[jx],
-                _table_column[:, w, jy, a, b],
-            )
-    return result
-
-
 _kernels = dict(
     uniform=(
         na.ScalarArray(_uniform, axes=("w", "kx", "ky")),
         _same,
         None,
     ),
-    per_pixel=(
-        na.ScalarArray(_per_pixel, axes=("w", "x", "y", "kx", "ky")),
-        _own,
-        None,
-    ),
     interpolated=(
         na.ScalarArray(_table, axes=(_axis_interpolation, "w", "kx", "ky")),
         _interpolated,
-        (
-            na.ScalarArray(_position, axes=("x", "y")),
-            na.ScalarArray(_nodes, axes=_axis_interpolation),
-        ),
-    ),
-    per_row=(
-        na.ScalarArray(_per_row, axes=("w", "x", "kx", "ky")),
-        _row,
-        None,
-    ),
-    interpolated_column=(
-        na.ScalarArray(
-            _table_column,
-            axes=(_axis_interpolation, "w", "y", "kx", "ky"),
-        ),
-        _interpolated_column,
-        (
-            na.ScalarArray(_position, axes=("x", "y")),
-            na.ScalarArray(_nodes_row, axes=("x", _axis_interpolation)),
-        ),
+        na.ScalarArray(_position, axes=("x", "y")),
     ),
 )
 
@@ -147,12 +95,10 @@ def test_blur(
     """
     The spread, and its transpose, is the product with the explicit matrix
     whose column for each pixel is its kernel,
-    whether every pixel has the same kernel, its own, that of its row,
-    one interpolated between nodes,
-    or one interpolated between the nodes of its row in the table of its
-    column.
+    whether every pixel has the same kernel or one interpolated between
+    evenly spaced nodes at its position, clamped to the range of the nodes.
     """
-    kernel, function, interpolation = _kernels[kind]
+    kernel, function, position = _kernels[kind]
     values = na.ScalarArray(_values, axes=("w", "x", "y"))
 
     result = _blur(
@@ -162,7 +108,7 @@ def test_blur(
         axis_kernel=("kx", "ky"),
         wrap=wrap,
         transpose=transpose,
-        interpolation=interpolation,
+        position=position,
     )
 
     matrix = _matrix(function, wrap)
@@ -176,18 +122,13 @@ def test_blur(
 
 
 def test_blur_units() -> None:
-    """
-    The result has the units of the values times the units of the kernel,
-    and the nodes of the interpolation are converted to the units of the
-    positions.
-    """
+    """The result has the units of the values times the units of the kernel."""
     values = na.ScalarArray(_values * u.photon, axes=("w", "x", "y"))
     kernel = na.ScalarArray(
         _table * u.electron / u.photon,
         axes=(_axis_interpolation, "w", "kx", "ky"),
     )
-    position = na.ScalarArray(_position * u.mm, axes=("x", "y"))
-    nodes = na.ScalarArray(_nodes * 1000 * u.um, axes=_axis_interpolation)
+    position = na.ScalarArray(_position, axes=("x", "y"))
 
     result = _blur(
         values=values,
@@ -196,7 +137,7 @@ def test_blur_units() -> None:
         axis_kernel=("kx", "ky"),
         wrap=False,
         transpose=False,
-        interpolation=(position, nodes),
+        position=position,
     )
     expected = _blur(
         values=values.value,
@@ -205,7 +146,7 @@ def test_blur_units() -> None:
         axis_kernel=("kx", "ky"),
         wrap=False,
         transpose=False,
-        interpolation=(position.value, nodes.to(u.mm).value),
+        position=position,
     )
 
     assert result.unit.is_equivalent(u.electron)
