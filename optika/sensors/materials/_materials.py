@@ -2355,16 +2355,6 @@ def covariance_signal(
     if n_substrate is None:
         n_substrate = optika.chemicals.Chemical("Si").n(wavelength)
 
-    vmr = vmr_signal(
-        wavelength=wavelength,
-        direction=direction,
-        n=n,
-        n_substrate=n_substrate,
-        thickness_implant=thickness_implant,
-        cce_backsurface=cce_backsurface,
-        temperature=temperature,
-    )
-
     direction_substrate = optika.materials.snells_law_scalar(
         cos_incidence=direction,
         index_refraction=n,
@@ -2375,6 +2365,81 @@ def covariance_signal(
         wavelength=wavelength,
         n_substrate=n_substrate,
         direction_substrate=direction_substrate,
+    )
+
+    return _covariance_signal(
+        wavelength=wavelength,
+        absorption=absorption,
+        thickness_implant=thickness_implant,
+        thickness_substrate=thickness_substrate,
+        diffusion=diffusion,
+        width_pixel=width_pixel,
+        cce_backsurface=cce_backsurface,
+        temperature=temperature,
+        axis_x=axis_x,
+        axis_y=axis_y,
+        num=num,
+    )
+
+
+def _covariance_signal(
+    wavelength: u.Quantity | na.AbstractScalar,
+    absorption: u.Quantity | na.AbstractScalar,
+    thickness_implant: u.Quantity | na.AbstractScalar,
+    thickness_substrate: u.Quantity | na.AbstractScalar,
+    diffusion: None | AbstractDiffusionModel,
+    width_pixel: (
+        None | u.Quantity | na.AbstractScalar | na.AbstractCartesian2dVectorArray
+    ),
+    cce_backsurface: u.Quantity | na.AbstractScalar,
+    temperature: u.Quantity | na.AbstractScalar,
+    axis_x: str,
+    axis_y: str,
+    num: None | int = None,
+) -> na.FunctionArray[na.Cartesian2dVectorArray, na.AbstractScalar]:
+    """
+    The body of :func:`covariance_signal`,
+    given the absorption coefficient per unit perpendicular depth.
+
+    Parameters
+    ----------
+    wavelength
+        The vacuum wavelength of the absorbed photons.
+    absorption
+        The absorption coefficient of the light-sensitive region,
+        per unit perpendicular depth.
+    thickness_implant
+        The thickness of the implant layer.
+    thickness_substrate
+        The thickness of the entire light-sensitive region of the device.
+    diffusion
+        A model of the lateral diffusion of charge in the sensor,
+        or :obj:`None` if charge does not diffuse.
+    width_pixel
+        The size of a single pixel on the sensor,
+        required if `diffusion` is given.
+    cce_backsurface
+        The differential charge collection efficiency on the back surface
+        of the sensor.
+    temperature
+        The temperature of the light-sensitive silicon layer.
+    axis_x
+        The name of the horizontal axis of the kernel.
+    axis_y
+        The name of the vertical axis of the kernel.
+    num
+        The number of pixels along each axis of the kernel,
+        or :obj:`None` for the default of :func:`covariance_signal`.
+    """
+    vmr = _vmr_signal(
+        wavelength=wavelength,
+        absorption=absorption,
+        thickness_implant=thickness_implant,
+        thickness_substrate=thickness_substrate,
+        diffusion=None,
+        width_pixel=None,
+        cce_backsurface=cce_backsurface,
+        temperature=temperature,
     )
 
     iqy = quantum_yield_ideal(
@@ -3946,24 +4011,11 @@ class AbstractBackIlluminatedSiliconSensorMaterial(
         ) = None,
         num: None | int = None,
     ) -> na.FunctionArray[na.Cartesian2dVectorArray, na.AbstractScalar]:
-        # `direction` is the cosine of the refracted angle inside the
-        # substrate, so pass ``n == n_substrate``, as in `kernel`
-        n_substrate = self._chemical.n(wavelength)
-
-        return covariance_signal(
-            wavelength=wavelength,
+        return _covariance_signal(
             axis_x=axis_x,
             axis_y=axis_y,
-            direction=direction,
-            n=n_substrate,
-            n_substrate=n_substrate,
-            thickness_implant=self.thickness_implant,
-            thickness_substrate=self.thickness_substrate,
-            diffusion=self.diffusion if width_pixel is not None else None,
-            width_pixel=width_pixel,
-            cce_backsurface=self.cce_backsurface,
-            temperature=self.temperature,
             num=num,
+            **self._arguments(wavelength, direction, width_pixel),
         )
 
     def _arguments(
