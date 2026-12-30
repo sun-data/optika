@@ -1266,6 +1266,8 @@ class AbstractTestAbstractSequentialSystem(
             assert isinstance(ax, plt.Axes)
             assert ax.has_data()
 
+        plt.close(fig)
+
     @pytest.mark.parametrize("seed", [None, 0])
     def test_rayfunction_from_pupil_vertices(
         self,
@@ -1877,6 +1879,43 @@ def test_rayfunction_from_pupil_vertices_refuses_axes_the_grid_lacks(
             pupil=_grid_vertices("pupil", num=6),
             axis_pupil=axis_pupil,
         )
+
+
+@pytest.mark.parametrize("coordinates_pupil", ["rectangular", "polar"])
+def test_spot_diagram_sizes_each_marker_by_the_area_of_its_pupil_cell(
+    coordinates_pupil: str,
+) -> None:
+    """
+    The area of each marker is proportional to the area of the pupil cell
+    its ray stands for: equal across a rectangular pupil, and growing toward
+    the edge of a polar one, whose cells are wedges.
+    """
+    system = _system_round_pupil(coordinates_pupil)
+    system = dataclasses.replace(
+        system,
+        grid_input=dataclasses.replace(
+            system.grid_input,
+            field=na.Cartesian2dVectorArray(
+                x=na.linspace(0, 0, axis="field_x", num=1),
+                y=na.linspace(0, 0, axis="field_y", num=1),
+            ),
+        ),
+    )
+    s = 7
+
+    fig, ax = system.spot_diagram(s=s, pupil=_grid_vertices("pupil", num=6), seed=0)
+    (collection,) = ax.ndarray.collections
+    sizes = collection.get_sizes()
+    plt.close(fig)
+
+    # the rays which miss the mirror carry no light
+    sizes = sizes[sizes > 0]
+
+    assert np.isclose(sizes.max(), s)
+    if coordinates_pupil == "rectangular":
+        assert np.allclose(sizes, s)
+    else:
+        assert sizes.min() < s / 2
 
 
 def test_area_effective_ignores_field_outside_the_field_of_view():
@@ -5611,9 +5650,9 @@ def _system_paraboloid(
 
 def _pupil_paraboloid() -> na.Cartesian2dVectorArray:
     """
-    A grid of positions on the mirror of :func:`_system_paraboloid`, across
-    the square which bounds its aperture, so that the corners of the grid
-    miss the mirror.
+    The vertices of a grid of cells on the mirror of
+    :func:`_system_paraboloid`, across the square which bounds its aperture,
+    so that the corners of the grid miss the mirror.
     """
     return na.Cartesian2dVectorLinearSpace(
         start=-_radius_paraboloid,
@@ -5623,14 +5662,22 @@ def _pupil_paraboloid() -> na.Cartesian2dVectorArray:
     ).explicit
 
 
+def _centers_paraboloid() -> na.Cartesian2dVectorArray:
+    """
+    The centers of the cells of :func:`_pupil_paraboloid`, which are equal
+    in area, so that the rays through them count equally.
+    """
+    return _pupil_paraboloid().cell_centers(_axis_pupil_paraboloid)
+
+
 def _radius_spot_paraboloid(
     defocus: u.Quantity,
     weight: na.ScalarLike = 1,
 ) -> na.AbstractScalar:
     r"""
     The RMS radius of the spot :func:`_system_paraboloid` makes on axis, from
-    the rays of :func:`_pupil_paraboloid` which land on the mirror, measured
-    from its centroid.
+    the rays of :func:`_centers_paraboloid` which land on the mirror,
+    measured from its centroid.
 
     A paraboloid focuses an object on its axis to a point. The ray which
     strikes it at a height :math:`h` does so a sag :math:`h^2 / 4 f` in front
@@ -5648,7 +5695,7 @@ def _radius_spot_paraboloid(
         Equal weights give a spot symmetric about the axis.
     """
     f = _focal_length_paraboloid
-    pupil = _pupil_paraboloid()
+    pupil = _centers_paraboloid()
     height = pupil.length
     spot = -defocus * pupil / (f - np.square(height) / (4 * f))
     weight = np.where(height <= _radius_paraboloid, weight, 0)
@@ -5679,9 +5726,10 @@ def test_radius_spot_of_a_defocused_paraboloid(defocus: u.Quantity) -> None:
     pupil = _pupil_paraboloid()
 
     # the premise: some of the rays miss the mirror, and some don't
-    rays = system.rayfunction(pupil=pupil, normalized_pupil=False).outputs
+    centers = _centers_paraboloid()
+    rays = system.rayfunction(pupil=centers, normalized_pupil=False).outputs
     count = rays.unvignetted.sum(_axis_pupil_paraboloid)
-    assert np.all((0 < count) & (count < pupil.length.size))
+    assert np.all((0 < count) & (count < centers.length.size))
 
     result = system.radius_spot(pupil=pupil, normalized_pupil=False)
     expected = _radius_spot_paraboloid(defocus)
@@ -5719,7 +5767,10 @@ def test_radius_spot_is_weighted_by_intensity() -> None:
     pupil = _pupil_paraboloid()
     system = _system_paraboloid(defocus, material=_RampMirror())
     result = system.radius_spot(pupil=pupil, normalized_pupil=False)
-    expected = _radius_spot_paraboloid(defocus, weight=_reflectivity_ramp(pupil.x))
+    expected = _radius_spot_paraboloid(
+        defocus,
+        weight=_reflectivity_ramp(_centers_paraboloid().x),
+    )
 
     # the premise: weighting the rays changes the size of the spot
     assert np.all(np.abs(expected / _radius_spot_paraboloid(defocus) - 1) > 0.01)
@@ -5764,9 +5815,10 @@ def test_radius_spot_of_a_spot_on_the_edge_of_the_sensor() -> None:
         system,
         sensor=dataclasses.replace(system.sensor, clip_rays=False),
     )
-    count = system.rayfunction(pupil=pupil, normalized_pupil=False)
+    centers = _centers_paraboloid()
+    count = system.rayfunction(pupil=centers, normalized_pupil=False)
     count = count.outputs.unvignetted.sum(_axis_pupil_paraboloid)
-    count_all = unclipped.rayfunction(pupil=pupil, normalized_pupil=False)
+    count_all = unclipped.rayfunction(pupil=centers, normalized_pupil=False)
     count_all = count_all.outputs.unvignetted.sum(_axis_pupil_paraboloid)
     assert np.all((0 < count) & (count < count_all))
 
@@ -5819,29 +5871,55 @@ def test_radius_spot_keeps_the_axes_it_does_not_measure_over() -> None:
     assert np.all(result < _radius_spot_paraboloid(defocus))
 
 
-def test_radius_spot_of_the_pupil_of_the_system() -> None:
+def test_radius_spot_default_pupil() -> None:
     """
-    The pupil positions of the system itself are measured over its
-    :attr:`~optika.systems.SequentialSystem.axis_pupil`, so an extra axis of
-    them is kept, as it is when the same positions are given along with
-    their axes.
+    Given no pupil grid, each spot is traced through the cells of the grid
+    :meth:`area_effective` uses when given none, whatever pupil positions
+    the system itself carries.
     """
     system = _system_paraboloid(1 * u.mm)
-    system = dataclasses.replace(
-        system,
-        grid_input=dataclasses.replace(
-            system.grid_input,
-            pupil=_halves(system.grid_input.pupil.explicit),
-        ),
-        axis_pupil=_axis_pupil_paraboloid,
-    )
     result = system.radius_spot()
-    expected = system.radius_spot(
-        pupil=system.grid_input.pupil,
-        axis_pupil=_axis_pupil_paraboloid,
-    )
-    assert na.shape(result) == {"half": 2}
+    expected = system.radius_spot(pupil=system._pupil_vertices_default)
+    assert na.shape(result) == dict()
     assert np.all(result == expected)
+
+
+def test_radius_spot_follows_its_seed() -> None:
+    """
+    A seed draws each ray inside its pupil cell, the same way each time,
+    which moves the spot size a little from that of the cell centers.
+    """
+    system = _system_paraboloid(1 * u.mm)
+
+    def radius(seed: None | int) -> na.AbstractScalar:
+        return system.radius_spot(
+            pupil=_pupil_paraboloid(),
+            normalized_pupil=False,
+            seed=seed,
+        )
+
+    assert np.all(radius(42) == radius(42))
+    assert np.all(radius(42) != radius(None))
+    assert np.allclose(radius(42), radius(None), rtol=0.05)
+
+
+@pytest.mark.parametrize("coordinates_pupil", ["rectangular", "polar"])
+def test_radius_spot_does_not_depend_on_the_coordinates_of_the_pupil(
+    coordinates_pupil: str,
+) -> None:
+    """
+    The spot is the same size whichever coordinates the pupil is sampled in,
+    since each ray counts for the area of the pupil it stands for.
+    """
+    system = _system_round_pupil(coordinates_pupil)
+
+    result = system.radius_spot(pupil=_grid_vertices("pupil", num=101))
+
+    marginal = system.rayfunction(
+        pupil=na.Cartesian2dVectorArray(_radius_round_pupil, 0 * u.mm),
+        normalized_pupil=False,
+    ).outputs
+    assert np.isclose(result, marginal.position.xy.length / 2, rtol=0.02)
 
 
 @pytest.mark.parametrize(
