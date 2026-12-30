@@ -1,3 +1,4 @@
+from typing import Callable
 import dataclasses
 import pytest
 import scipy.optimize
@@ -1301,9 +1302,12 @@ def test_signal_expected_no_absorption(monkeypatch: pytest.MonkeyPatch) -> None:
     nums = []
     interpolate_kernel = materials._interpolate_kernel
 
-    def recorded(*args, **kwargs) -> na.AbstractScalar:
+    def recorded(
+        kernel: Callable[[na.AbstractScalar], na.AbstractScalar],
+        axis_kernel: tuple[str, str],
+    ) -> na.AbstractScalar:
         """The table of kernels, with its number of nodes written down."""
-        table = interpolate_kernel(*args, **kwargs)
+        table = interpolate_kernel(kernel, axis_kernel)
         nums.append(table.shape[materials._axis_interpolation])
         return table
 
