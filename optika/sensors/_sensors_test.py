@@ -1,3 +1,4 @@
+from typing import Callable
 import pytest
 import dataclasses
 import numpy as np
@@ -297,27 +298,79 @@ class AbstractTestAbstractImagingSensor(
         assert "wavelength" in na.shape(result.outputs)
         assert np.all(np.isfinite(result.outputs.to_value(u.photon / u.s)))
 
-    def test_uniform_image(self, a: optika.sensors.AbstractImagingSensor) -> None:
+    @staticmethod
+    def _cases_uniform(
+        a: optika.sensors.AbstractImagingSensor,
+    ) -> list[tuple[Callable, u.Quantity, dict[str, bool]]]:
         """
-        An image which is the same in every pixel, given without the axes of
-        the pixel grid, such as a flat field,
-        is exposed, transposed and backprojected as the same image given on
-        every pixel of the sensor.
+        The maps of a sensor between the photons and the electrons in each
+        pixel, a value for every pixel of the image each is given,
+        and the arguments which keep its wavelength bins apart.
         """
-        num_pixel = na.Cartesian2dVectorArray(12, 10)
-        a = dataclasses.replace(a, num_pixel=num_pixel, timedelta_exposure=10 * u.s)
-        shape = self._shape(a, wavelength=False)
-
-        cases = [
+        return [
             (a.expose, 100 * u.photon / u.s, dict(noise=False, integrate=False)),
             (a.expose_transposed, 100 * u.electron, dict()),
             (a.backproject, 100 * u.electron, dict(integrate=False)),
         ]
-        for method, value, kwargs in cases:
-            result = method(self._image(a, value), **kwargs)
+
+    @pytest.mark.parametrize("single", [False, True])
+    def test_uniform_image(
+        self,
+        a: optika.sensors.AbstractImagingSensor,
+        single: bool,
+    ) -> None:
+        """
+        An image which is the same in every pixel, such as a flat field,
+        given without the axes of the pixel grid or with a single element
+        along them,
+        is exposed, transposed and backprojected as the same image given on
+        every pixel of the sensor,
+        which it is broadcast to only if charge diffuses between the pixels.
+        """
+        num_pixel = na.Cartesian2dVectorArray(12, 10)
+        a = dataclasses.replace(a, num_pixel=num_pixel, timedelta_exposure=10 * u.s)
+        shape = self._shape(a, wavelength=False)
+        shape_single = {axis: 1 for axis in shape}
+        diffuses = a.material._diffuses(a.width_pixel)
+
+        for method, value, kwargs in self._cases_uniform(a):
+            uniform = na.broadcast_to(value, shape_single) if single else value
+            result = method(self._image(a, uniform), **kwargs)
             expected = method(self._image(a, na.broadcast_to(value, shape)), **kwargs)
-            assert result.outputs.shape == expected.outputs.shape
+            if diffuses:
+                assert result.outputs.shape == expected.outputs.shape
+            else:
+                shape_result = na.shape(result.outputs)
+                assert all(shape_result.get(axis, 1) == 1 for axis in shape)
             assert np.allclose(result.outputs, expected.outputs)
+
+    def test_num_pixel_unset(self, a: optika.sensors.AbstractImagingSensor) -> None:
+        """
+        A sensor whose number of pixels is not set exposes, transposes and
+        backprojects an image given on both axes of its pixel grid,
+        and, if charge diffuses between its pixels, refuses an image which
+        does not vary along them, since it cannot tell how many pixels the
+        image covers.
+        """
+        b = dataclasses.replace(a, timedelta_exposure=10 * u.s)
+        a = dataclasses.replace(b, num_pixel=None)
+        shape = self._shape(a, wavelength=False)
+        diffuses = a.material._diffuses(a.width_pixel)
+
+        cases = zip(self._cases_uniform(a), self._cases_uniform(b))
+        for (method, value, kwargs), (method_b, _, _) in cases:
+            image = self._image(a, na.broadcast_to(value, shape))
+            result = method(image, **kwargs)
+            expected = method_b(image, **kwargs)
+            assert np.all(result.outputs == expected.outputs)
+
+            for uniform in (value, na.broadcast_to(value, {axis: 1 for axis in shape})):
+                if diffuses:
+                    with pytest.raises(ValueError, match="`num_pixel` must be set"):
+                        method(self._image(a, uniform), **kwargs)
+                else:
+                    result = method(self._image(a, uniform), **kwargs)
+                    assert np.allclose(result.outputs, expected.outputs)
 
     def test_uncertainty(self, a: optika.sensors.AbstractImagingSensor) -> None:
         electrons = na.random.uniform(0, 1000, shape_random=self._shape(a))

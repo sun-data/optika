@@ -164,3 +164,46 @@ def test_blur_requires_grid() -> None:
             wrap=False,
             transpose=False,
         )
+
+
+@pytest.mark.parametrize("wrap", [False, True])
+@pytest.mark.parametrize("transpose", [False, True])
+def test_blur_position_nan(wrap: bool, transpose: bool) -> None:
+    """
+    A pixel whose position is not a number has no kernel,
+    so the pixels which its kernel reaches are not a number,
+    or, for the transpose, it alone is not,
+    and every other pixel is what it is when that pixel has a kernel.
+    """
+    jx, jy = 3, 2
+    position = _position.copy()
+    position[jx, jy] = np.nan
+
+    kwargs = dict(
+        values=na.ScalarArray(_values, axes=("w", "x", "y")),
+        kernel=_kernels["interpolated"][0],
+        axis_xy=("x", "y"),
+        axis_kernel=("kx", "ky"),
+        wrap=wrap,
+        transpose=transpose,
+    )
+    result = _blur(position=na.ScalarArray(position, axes=("x", "y")), **kwargs)
+    expected = _blur(position=_kernels["interpolated"][2], **kwargs)
+    result = result.ndarray_aligned(("w", "x", "y"))
+    expected = expected.ndarray_aligned(("w", "x", "y"))
+
+    reached = np.zeros((_num_x, _num_y), dtype=bool)
+    if transpose:
+        reached[jx, jy] = True
+    else:
+        for a in range(_num_kernel_x):
+            for b in range(_num_kernel_y):
+                ix = jx + a - _num_kernel_x // 2
+                iy = jy + b - _num_kernel_y // 2
+                if wrap:
+                    reached[ix % _num_x, iy % _num_y] = True
+                elif 0 <= ix < _num_x and 0 <= iy < _num_y:
+                    reached[ix, iy] = True
+
+    assert np.all(np.isnan(result[:, reached]))
+    assert np.array_equal(result[:, ~reached], expected[:, ~reached])

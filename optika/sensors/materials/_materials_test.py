@@ -1123,9 +1123,237 @@ def test_signal_expected_sensor_varies(name: str) -> None:
         )
 
 
+def _material_diffusing() -> (
+    optika.sensors.materials.AbstractBackIlluminatedSiliconSensorMaterial
+):
+    """A material in which charge diffuses between pixels of 16 microns."""
+    return optika.sensors.materials.e2v_ccd97()
+
+
+def _direction_ramp(shape: dict[str, int]) -> na.ScalarArray:
+    """
+    The cosine of an angle which grows from 0 to 30 degrees along the first
+    axis of a pixel grid, in every pixel of the grid.
+
+    Parameters
+    ----------
+    shape
+        The shape of the pixel grid.
+    """
+    num_x, num_y = shape.values()
+    cosine = np.cos(np.deg2rad(np.linspace(0, 30, num_x)))
+    return na.ScalarArray(
+        ndarray=cosine[:, np.newaxis] * np.ones((num_x, num_y)),
+        axes=tuple(shape),
+    )
+
+
+def test_signal_expected_nan() -> None:
+    """
+    A pixel whose direction is not a number spreads electrons which are not
+    a number over the pixels its kernel reaches,
+    and collects such a number in the transpose,
+    while every other pixel is what it is without that pixel's photons;
+    and a wavelength which is not a number takes only its own electrons
+    with it.
+    """
+    material = _material_diffusing()
+    shape = dict(pixel_x=12, pixel_y=14)
+    kwargs = dict(width_pixel=16 * u.um, axis_xy=tuple(shape))
+    wavelength = 304 * u.AA
+    rng = np.random.default_rng(0)
+    values = na.ScalarArray(rng.uniform(1, 100, tuple(shape.values())), tuple(shape))
+    direction = _direction_ramp(shape)
+
+    # a pixel in the middle of the grid, and of the range of the directions
+    jx, jy = 5, 6
+    direction_nan = direction.copy()
+    direction_nan.ndarray[jx, jy] = np.nan
+    values_without = values.copy()
+    values_without.ndarray[jx, jy] = 0
+
+    kernel = material.kernel(wavelength, "kx", "ky", width_pixel=16 * u.um)
+    half = kernel.outputs.shape["kx"] // 2
+    reached = np.zeros(tuple(shape.values()), dtype=bool)
+    reached[jx - half : jx + half + 1, jy - half : jy + half + 1] = True
+    assert not np.all(reached)
+
+    photons = values * u.photon
+    result = material.signal(photons, wavelength, direction_nan, noise=False, **kwargs)
+    expected = material.signal(photons, wavelength, direction, noise=False, **kwargs)
+    without = material.signal(
+        photons=values_without * u.photon,
+        wavelength=wavelength,
+        direction=direction,
+        noise=False,
+        **kwargs,
+    )
+    assert np.array_equal(np.isnan(result.ndarray), reached)
+    assert np.allclose(result.ndarray[~reached], expected.ndarray[~reached])
+    assert np.allclose(without.ndarray[~reached], expected.ndarray[~reached])
+
+    electrons = values * u.electron
+    result = material.signal_transposed(electrons, wavelength, direction_nan, **kwargs)
+    expected = material.signal_transposed(electrons, wavelength, direction, **kwargs)
+    only = np.zeros_like(reached)
+    only[jx, jy] = True
+    assert np.array_equal(np.isnan(result.ndarray), only)
+    assert np.allclose(result.ndarray[~only], expected.ndarray[~only])
+
+    wavelengths = na.ScalarArray([304, np.nan, 630] * u.AA, axes="wavelength")
+    finite = dict(wavelength=slice(None, None, 2))
+    result = material.signal(photons, wavelengths, direction, noise=False, **kwargs)
+    expected = material.signal(
+        photons=photons,
+        wavelength=wavelengths[finite],
+        direction=direction,
+        noise=False,
+        **kwargs,
+    )
+    assert np.all(np.isnan(result[dict(wavelength=1)].ndarray))
+    assert np.allclose(result[finite], expected)
+
+    # a grid without a direction which is a number has no kernel at all
+    result = material.signal(
+        photons=photons,
+        wavelength=wavelength,
+        direction=np.nan * direction,
+        noise=False,
+        **kwargs,
+    )
+    assert np.all(np.isnan(result.ndarray))
+
+
+def test_signal_expected_nan_sample() -> None:
+    """
+    A direction which is not a number in one sample of an uncertain direction
+    leaves the nominal electrons and the other samples as they are.
+    """
+    material = _material_diffusing()
+    shape = dict(pixel_x=12, pixel_y=14)
+    kwargs = dict(width_pixel=16 * u.um, axis_xy=tuple(shape), noise=False)
+    wavelength = 304 * u.AA
+    photons = na.random.uniform(1, 100, shape_random=shape) * u.photon
+    nominal = _direction_ramp(shape)
+    axis = na.UncertainScalarArray.axis_distribution
+
+    samples = np.repeat(nominal.ndarray[..., np.newaxis], 3, axis=-1)
+    samples[5, 6, 1] = np.nan
+    direction = na.UncertainScalarArray(
+        nominal=nominal,
+        distribution=na.ScalarArray(samples, axes=tuple(shape) + (axis,)),
+    )
+
+    result = material.signal(photons, wavelength, direction, **kwargs)
+    expected = material.signal(photons, wavelength, nominal, **kwargs)
+
+    assert np.allclose(result.nominal, expected)
+    for i in (0, 2):
+        assert np.allclose(result.distribution[{axis: i}], expected)
+    sample = result.distribution[{axis: 1}].ndarray
+    assert np.any(np.isnan(sample))
+    assert np.allclose(sample[~np.isnan(sample)], expected.ndarray[~np.isnan(sample)])
+
+
+@pytest.mark.parametrize("varies", [False, True])
+def test_signal_expected_no_wavelengths(varies: bool) -> None:
+    """
+    Without a wavelength, as in an exposure without a wavelength bin,
+    the expected signal, its transpose, its backprojection and its
+    uncertainty are empty, whether or not the direction varies over the
+    pixel grid.
+    """
+    material = _material_diffusing()
+    shape = dict(pixel_x=12, pixel_y=14)
+    width_pixel = 16 * u.um
+    kwargs = dict(width_pixel=width_pixel, axis_xy=tuple(shape))
+    wavelength = na.ScalarArray(np.zeros(0) * u.AA, axes="wavelength")
+    direction = _direction_ramp(shape) if varies else 1
+    values = na.random.uniform(1, 100, shape_random=shape)
+    photons = values * u.photon
+    electrons = values * u.electron
+
+    results = [
+        material.signal(photons, wavelength, direction, noise=False, **kwargs),
+        material.signal_transposed(electrons, wavelength, direction, **kwargs),
+        material.backproject(electrons, wavelength, direction, **kwargs),
+        material.uncertainty(electrons, wavelength, direction, width_pixel),
+    ]
+    units = [u.electron, u.electron**2 / u.photon, u.photon, u.electron]
+    for result, unit in zip(results, units):
+        assert result.shape == dict(wavelength=0) | shape
+        assert result.unit.is_equivalent(unit)
+
+    kernel = material.kernel(wavelength, "kx", "ky", direction, width_pixel)
+    assert kernel.outputs.shape["wavelength"] == 0
+
+
+def test_signal_expected_no_absorption(monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    A pixel which absorbs nothing, such as one whose direction is zero,
+    has the kernel of photons absorbed uniformly in depth,
+    that of the smallest optical depth the kernel is evaluated at,
+    and does not stretch the nodes of the kernel to their largest number.
+    """
+    materials = optika.sensors.materials._materials
+    monkeypatch.setattr(materials, "_tolerance_interpolation_kernel", 1e-4)
+
+    nums = []
+    interpolate_kernel = materials._interpolate_kernel
+
+    def recorded(*args, **kwargs) -> na.AbstractScalar:
+        """The table of kernels, with its number of nodes written down."""
+        table = interpolate_kernel(*args, **kwargs)
+        nums.append(table.shape[materials._axis_interpolation])
+        return table
+
+    monkeypatch.setattr(materials, "_interpolate_kernel", recorded)
+
+    material = _material_diffusing()
+    shape = dict(pixel_x=12, pixel_y=14)
+    width_pixel = 16 * u.um
+    wavelength = 304 * u.AA
+    jx, jy = 5, 6
+
+    direction = _direction_ramp(shape)
+    direction.ndarray[jx, jy] = 0
+    photons = np.zeros(tuple(shape.values()))
+    photons[jx, jy] = 100
+
+    result = material.signal(
+        photons=na.ScalarArray(photons, axes=tuple(shape)) * u.photon,
+        wavelength=wavelength,
+        direction=direction,
+        width_pixel=width_pixel,
+        axis_xy=tuple(shape),
+        noise=False,
+    )
+
+    arguments = material._arguments(wavelength, 1, width_pixel)
+    arguments["absorption"] = (
+        materials._optical_depth_gain_min / material.thickness_substrate
+    )
+    expected = materials._kernel_signal(axis_x="kx", axis_y="ky", **arguments)
+    expected = 100 * u.photon * expected
+    half = expected.outputs.shape["kx"] // 2
+    window = dict(
+        pixel_x=slice(jx - half, jx + half + 1),
+        pixel_y=slice(jy - half, jy + half + 1),
+    )
+
+    assert np.allclose(
+        result[window].ndarray_aligned(tuple(shape)),
+        expected.outputs.ndarray_aligned(("kx", "ky")),
+        rtol=1e-12,
+    )
+    assert np.isclose(result.sum(), expected.outputs.sum())
+    assert nums and max(nums) < materials._num_interpolation_kernel_max
+
+
 @pytest.mark.parametrize(
     argnames="thickness_implant",
     argvalues=[
+        0 * u.AA,
         1500 * u.AA,
         20 * u.um,
     ],
@@ -1137,7 +1365,8 @@ def test_gain(thickness_implant: u.Quantity) -> None:
     efficiency over the depths at which photons are absorbed in the
     light-sensitive region,
     for a sensor which absorbs everything at its surface, one which absorbs
-    nothing, and an implant which is thicker than the region.
+    nothing, an implant which is thicker than the region,
+    and a sensor without an implant, which collects all of the charge.
     """
     materials = optika.sensors.materials._materials
     wavelength = 304 * u.AA
@@ -1164,6 +1393,8 @@ def test_gain(thickness_implant: u.Quantity) -> None:
 
     def eta(depth: u.Quantity | na.AbstractScalar) -> na.AbstractScalar:
         """The differential charge collection efficiency at a depth."""
+        if thickness_implant == 0:
+            return 1 + 0 * depth.value
         slope = (1 - cce_backsurface) / thickness_implant
         return np.minimum(cce_backsurface + slope * depth, 1)
 
@@ -1176,18 +1407,42 @@ def test_gain(thickness_implant: u.Quantity) -> None:
     expected = expected * optika.sensors.quantum_yield_ideal(wavelength)
 
     assert np.allclose(result, expected, rtol=1e-6)
+    assert np.all(np.isfinite(result.ndarray))
+
+
+def test_backproject_no_implant() -> None:
+    """
+    A sensor without an implant, in which charge diffuses, backprojects the
+    electrons of a uniform image onto that image in the middle of the grid.
+    """
+    material = dataclasses.replace(_material_diffusing(), thickness_implant=0 * u.nm)
+    shape = dict(pixel_x=24, pixel_y=24)
+    kwargs = dict(width_pixel=16 * u.um, axis_xy=tuple(shape))
+    wavelength = 304 * u.AA
+    photons = na.broadcast_to(50 * u.photon, shape)
+
+    # the differential charge collection efficiency divides by the
+    # thickness of the implant, and is one below it all the same
+    with np.errstate(divide="ignore"):
+        electrons = material.signal(photons, wavelength, noise=False, **kwargs)
+        result = material.backproject(electrons, wavelength, **kwargs)
+
+    assert np.all(np.isfinite(result.ndarray))
+    assert np.isclose(result[dict(pixel_x=12, pixel_y=12)], 50 * u.photon, rtol=1e-5)
 
 
 @pytest.mark.parametrize(
     argnames="kind",
-    argvalues=["smooth", "linear", "capped"],
+    argvalues=["smooth", "linear", "capped", "blocks", "nan"],
 )
 def test_interpolate_kernel(kind: str, monkeypatch: pytest.MonkeyPatch) -> None:
     """
     Interpolating linearly between the evenly spaced nodes gives the kernel
     to within the tolerance of its largest value for every element,
     a kernel which is linear needs no more than the first nodes,
-    and no kernel is given more than the largest number of nodes.
+    no kernel is given more than the largest number of nodes,
+    the evaluations after the first are of a few nodes at a time,
+    and an element which is not a number is left as it is.
     """
     materials = optika.sensors.materials._materials
     axis = materials._axis_interpolation
@@ -1197,9 +1452,15 @@ def test_interpolate_kernel(kind: str, monkeypatch: pytest.MonkeyPatch) -> None:
         axes=axis_kernel,
     )
     lower = na.ScalarArray(np.array([-3, 0.5]), axes="element")
+    if kind == "nan":
+        lower = na.ScalarArray(np.array([-3, np.nan]), axes="element")
+
+    nums = []
 
     def kernel(fraction: na.AbstractScalar) -> na.AbstractScalar:
         """A kernel which varies with the fraction of the way between the nodes."""
+        if axis in fraction.shape:
+            nums.append(fraction.shape[axis])
         position = lower + 4 * fraction
         if kind == "linear":
             return (1 + position) * weight
@@ -1207,6 +1468,9 @@ def test_interpolate_kernel(kind: str, monkeypatch: pytest.MonkeyPatch) -> None:
 
     if kind == "capped":
         monkeypatch.setattr(materials, "_num_interpolation_kernel_max", 12)
+    if kind == "blocks":
+        # two elements of nine pixels each, so two nodes at a time
+        monkeypatch.setattr(materials, "_size_kernel_max", 40)
 
     table = materials._interpolate_kernel(
         kernel=kernel,
@@ -1214,6 +1478,12 @@ def test_interpolate_kernel(kind: str, monkeypatch: pytest.MonkeyPatch) -> None:
     )
 
     num = table.shape[axis]
+    assert nums[0] == materials._num_interpolation_kernel
+    if kind == "blocks":
+        assert len(nums) > 2
+        assert max(nums[1:]) == 2
+    else:
+        assert nums[-1] == num
     if kind == "linear":
         assert num == materials._num_interpolation_kernel
     if kind == "capped":
@@ -1223,7 +1493,11 @@ def test_interpolate_kernel(kind: str, monkeypatch: pytest.MonkeyPatch) -> None:
     fraction = na.linspace(0, 1, axis="p", num=1001)
     exact = kernel(fraction).ndarray_aligned(("element", "p") + axis_kernel)
     table = table.ndarray_aligned(("element", axis) + axis_kernel)
-    for e in range(lower.shape["element"]):
+    elements = range(lower.shape["element"])
+    if kind == "nan":
+        assert np.all(np.isnan(table[1]))
+        elements = [0]
+    for e in elements:
         for a in range(3):
             for b in range(3):
                 interpolated = np.interp(

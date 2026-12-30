@@ -1001,6 +1001,12 @@ class AbstractDiffusionModel(
                     )
             result.append(weight * sum(integral[1:], integral[0]))
 
+        if not result:
+            # every region is skipped only if there is nothing to average,
+            # as for an exposure without a wavelength bin,
+            # and the average of nothing is as empty as the arguments
+            return weight_f * evaluate(az_f / absorption)
+
         return sum(result[1:], result[0])
 
     def fit_mean_charge_capture(

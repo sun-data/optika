@@ -32,7 +32,6 @@ from ..diffusion._models import (
     _check_num,
     _indices_kernel,
 )
-from ..diffusion._quadrature import _absorption_positive
 from ._blur import _blur, _axis_interpolation
 
 __all__ = [
@@ -2161,7 +2160,7 @@ _optical_depth_gain_min = 1e-7
 """
 The smallest optical depth of the light-sensitive region at which
 :func:`_gain` evaluates the average over depth of the differential charge
-collection efficiency.
+collection efficiency, and :func:`_spread` the kernel which sums to it.
 """
 
 
@@ -2211,6 +2210,8 @@ def _gain(
     So it is evaluated at an optical depth of no less than
     :obj:`_optical_depth_gain_min`.
 
+    A sensor without an implant, :math:`W = 0`, collects all of the charge.
+
     Parameters
     ----------
     wavelength
@@ -2256,8 +2257,9 @@ def _gain(
     aW = (absorption * thickness_implant).to(u.dimensionless_unscaled).value
     aT = (absorption * thickness_substrate).to(u.dimensionless_unscaled).value
 
-    lost = -np.expm1(-x) + (np.expm1(-x) + x * np.exp(-x)) / aW
-    lost = (1 - cce_backsurface) * lost / -np.expm1(-aT)
+    # without an implant the term in brackets is zero, as is `x`
+    lost = (np.expm1(-x) + x * np.exp(-x)) / np.where(aW > 0, aW, 1)
+    lost = (1 - cce_backsurface) * (lost - np.expm1(-x)) / -np.expm1(-aT)
 
     return iqy * (1 - lost)
 
@@ -2276,6 +2278,14 @@ _tolerance_interpolation_kernel = 1e-6
 """
 The largest error of the interpolated kernel of :func:`_kernel_collection`,
 relative to the largest value of the kernel, see :func:`_interpolate_kernel`.
+"""
+
+_size_kernel_max = 2**17
+"""
+The most elements of the kernel of :func:`_kernel_collection` that
+:func:`_interpolate_kernel` evaluates at once after its first evaluation,
+unless a single node has more.
+The average over depth holds each of them at every one of its nodes.
 """
 
 
@@ -2300,6 +2310,12 @@ def _interpolate_kernel(
     which usually leaves a single further evaluation.
     The table never has more than :obj:`_num_interpolation_kernel_max` nodes.
 
+    Every element of the kernel has the same nodes,
+    so the further evaluations are made a few nodes at a time,
+    of no more than :obj:`_size_kernel_max` elements together.
+    An element which is not finite, such as one of a kernel for an absorption
+    coefficient which is not a number, does not count toward the estimate.
+
     Parameters
     ----------
     kernel
@@ -2310,10 +2326,17 @@ def _interpolate_kernel(
         The two logical axes of the kernel.
     """
     axis = _axis_interpolation
-    num = _num_interpolation_kernel
+    num = step = _num_interpolation_kernel
 
     while True:
-        table = kernel(na.linspace(0, 1, axis=axis, num=num))
+        fraction = na.linspace(0, 1, axis=axis, num=num)
+        table = na.concatenate(
+            [
+                kernel(fraction[{axis: slice(start, start + step)}])
+                for start in range(0, num, step)
+            ],
+            axis=axis,
+        )
 
         bend = table[{axis: slice(2, None)}] + table[{axis: slice(None, -2)}]
         bend = np.abs(bend - 2 * table[{axis: slice(1, -1)}])
@@ -2322,6 +2345,7 @@ def _interpolate_kernel(
         peak = np.abs(table).max((axis,) + axis_kernel)
 
         error = bend / (8 * _tolerance_interpolation_kernel * peak)
+        error = np.where(np.isfinite(error), error, 0)
         error = max(
             float(na.as_named_array(function(error)).max().ndarray)
             for function in (na.nominal, optika._util._distribution)
@@ -2329,6 +2353,9 @@ def _interpolate_kernel(
 
         if error <= 1 or num >= _num_interpolation_kernel_max:
             return table
+
+        size_node = optika._util._distribution(table).size // num
+        step = max(1, _size_kernel_max // size_node)
 
         num = math.ceil(1.1 * (num - 1) * math.sqrt(error)) + 1
         num = min(num, _num_interpolation_kernel_max)
@@ -2372,6 +2399,17 @@ def _spread(
     the kernel is instead computed at nodes evenly spaced in the logarithm of
     the absorption coefficient, placed by :func:`_interpolate_kernel`,
     and interpolated linearly in that logarithm for each pixel.
+
+    The kernel is evaluated at an optical depth of the light-sensitive region
+    of no less than :obj:`_optical_depth_gain_min`, as :func:`_gain` is,
+    where it has all but reached its limit for photons absorbed uniformly in
+    depth, so that a pixel which absorbs nothing does not stretch the nodes
+    over absorption coefficients at which the kernel no longer changes.
+    A pixel whose absorption coefficient is not finite, such as one whose
+    angle of incidence is not a number, has no kernel:
+    the electrons it spreads over the pixels around it are not a number,
+    as is what the transpose collects in it,
+    and it takes no part in placing the nodes.
 
     Parameters
     ----------
@@ -2420,7 +2458,11 @@ def _spread(
         cce_backsurface=cce_backsurface,
     )
 
-    if not _spreads(diffusion, width_pixel):
+    shape = na.broadcast_shapes(na.shape(values), na.shape(absorption))
+
+    if not _spreads(diffusion, width_pixel) or 0 in shape.values():
+        # each pixel keeps its own electrons, or there are none to spread,
+        # as in an exposure without a wavelength bin
         gain = _gain(
             wavelength=wavelength,
             absorption=absorption,
@@ -2452,16 +2494,34 @@ def _spread(
             **sensor,
         )
 
+    absorption = np.maximum(
+        absorption,
+        _optical_depth_gain_min / thickness_substrate,
+    )
     axis = tuple(a for a in axis_xy if a in na.shape(absorption))
 
     if not axis:
         table = kernel(absorption)
         position = None
     else:
-        absorption = _absorption_positive(absorption, thickness_substrate)
         position = np.log(absorption.value)
         lower = position.min(axis)
-        width = position.max(axis) - lower
+        upper = position.max(axis)
+
+        finite = np.isfinite(lower + upper)
+        if not all(
+            np.all(function(finite))
+            for function in (na.nominal, optika._util._distribution)
+        ):
+            # the nodes span the coefficients which are finite,
+            # and a grid without one has no nodes
+            finite = np.isfinite(position)
+            position = np.where(finite, position, np.nan)
+            lower = np.where(finite, position, np.inf).min(axis)
+            upper = np.where(finite, position, -np.inf).max(axis)
+            lower = np.where(lower <= upper, lower, np.nan)
+
+        width = upper - lower
 
         def kernel_fraction(fraction: na.AbstractScalar) -> na.AbstractScalar:
             """
@@ -2498,6 +2558,24 @@ class AbstractSensorMaterial(
     """
     An interface representing the light-sensitive material of an imaging sensor.
     """
+
+    def _diffuses(
+        self,
+        width_pixel: (
+            None | u.Quantity | na.AbstractScalar | na.AbstractCartesian2dVectorArray
+        ),
+    ) -> bool:
+        """
+        Whether charge diffuses between pixels of the given size in this
+        material, which it does not unless a subclass says otherwise.
+
+        Parameters
+        ----------
+        width_pixel
+            The physical size of each pixel,
+            or :obj:`None` if the sensor is not resolved into pixels.
+        """
+        return False
 
     @abc.abstractmethod
     def signal(
@@ -3042,6 +3120,14 @@ class AbstractBackIlluminatedSiliconSensorMaterial(
         A model of the lateral diffusion of charge in this sensor,
         or :obj:`None` if charge does not diffuse.
         """
+
+    def _diffuses(
+        self,
+        width_pixel: (
+            None | u.Quantity | na.AbstractScalar | na.AbstractCartesian2dVectorArray
+        ),
+    ) -> bool:
+        return _spreads(self.diffusion, width_pixel)
 
     def width_charge_diffusion(
         self,

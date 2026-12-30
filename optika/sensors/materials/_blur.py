@@ -97,6 +97,9 @@ def _blur(
         The kernel of each pixel is interpolated linearly at its position
         as each pixel of the kernel is used,
         so that the kernels of all the pixels are never held at once.
+        A pixel whose position is not a number has no kernel,
+        so what it spreads, or collects for the transpose, is not a number
+        either.
     """
     arrays = (values, kernel) + (() if position is None else (position,))
     if any(isinstance(a, na.AbstractUncertainScalarArray) for a in arrays):
@@ -212,6 +215,10 @@ def _interpolation_weights(
     for nodes evenly spaced from zero to one,
     with the position clamped to that range.
 
+    A position which is not a number is given the first node and a weight
+    which is not a number, so that :func:`_blur_compiled` stays inside the
+    table and gives a result which is not a number.
+
     Parameters
     ----------
     position
@@ -228,7 +235,12 @@ def _interpolation_weights(
         b = t // num_x
         i = t % num_x
         for j in range(num_y):
-            p = min(max(position[b, i, j], 0.0), 1.0) * (num_node - 1)
+            p = position[b, i, j]
+            if p != p:
+                index[b, i, j] = 0
+                weight[b, i, j] = p
+                continue
+            p = min(max(p, 0.0), 1.0) * (num_node - 1)
             n = min(int(p), num_node - 2)
             index[b, i, j] = n
             weight[b, i, j] = p - n
@@ -263,6 +275,7 @@ def _blur_compiled(
     weight
         The weight of the next node of `table`, which the kernel of each
         pixel is interpolated toward, of shape ``(batch, x, y)``.
+        A weight which is not a number makes the kernel of its pixel so.
     uniform
         Whether every pixel has the first node of `table` as its kernel,
         in which case `index` and `weight` are not used.
@@ -322,7 +335,7 @@ def _blur_compiled(
                         n = index[b, s, r]
                         w = weight[b, s, r]
                     k = table[b, n, a, c]
-                    if w > 0:
+                    if w != 0:
                         k = (1 - w) * k + w * table[b, n + 1, a, c]
                     result[b, i, j] += k * values[b, s, r]
 

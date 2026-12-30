@@ -374,25 +374,47 @@ class AbstractImagingSensor(
         An image broadcast along each axis of the pixel grid,
         :attr:`axis_pixel`, which it does not vary along,
         to the number of pixels of the sensor along that axis,
+        if charge diffuses between the pixels,
         so that an image which is the same in every pixel, such as a flat
-        field, covers the whole sensor.
+        field, covers the whole sensor and loses the charge which diffuses
+        past its edges.
+
+        An image does not vary along an axis which it lacks,
+        or which it has a single element along.
+        If charge does not diffuse between the pixels, each pixel keeps its
+        own charge, and the image is returned as it is.
 
         Parameters
         ----------
         image
             The values of an image in each pixel.
         """
+        if not self.material._diffuses(self.width_pixel):
+            return image
+
         shape = na.shape(image)
+        axis_uniform = [
+            axis
+            for axis in (self.axis_pixel.x, self.axis_pixel.y)
+            if shape.get(axis, 1) == 1
+        ]
+        if not axis_uniform:
+            return image
+
+        if self.num_pixel is None:
+            raise ValueError(
+                f"`num_pixel` must be set to expose an image which does not "
+                f"vary along the axes {axis_uniform} of the pixel grid, "
+                f"since charge diffuses between the pixels of this sensor, "
+                f"got an image of shape {shape}."
+            )
+
         shape_pixel = {
             self.axis_pixel.x: self.num_pixel.x,
             self.axis_pixel.y: self.num_pixel.y,
         }
-        shape_missing = {
-            axis: num for axis, num in shape_pixel.items() if axis not in shape
-        }
-        if not shape_missing:
-            return image
-        return na.broadcast_to(image, shape | shape_missing)
+        shape_uniform = {axis: shape_pixel[axis] for axis in axis_uniform}
+        return na.broadcast_to(image, shape | shape_uniform)
 
     def _check_axis_kernel(
         self,
@@ -587,8 +609,11 @@ class AbstractImagingSensor(
             The wavelength inputs (``image.inputs.wavelength``) must be the
             bin *edges*, not the centers.
             An image which does not vary along an axis of the pixel grid,
-            such as a flat field, is the same in each of the
-            :attr:`num_pixel` pixels of the sensor along that axis.
+            such as a flat field, may be given without that axis,
+            or with a single element along it.
+            If charge diffuses between the pixels, it is the same in each of
+            the :attr:`num_pixel` pixels of the sensor along that axis,
+            and :attr:`num_pixel` must be set.
         direction
             The cosine of the refracted angle inside the light-sensitive region
             in each pixel, as produced by :meth:`collect`.
@@ -705,8 +730,11 @@ class AbstractImagingSensor(
             bin *edges* the result is computed on, not the centers,
             even for a single readout.
             An image which does not vary along an axis of the pixel grid,
-            such as a flat field, is the same in each of the
-            :attr:`num_pixel` pixels of the sensor along that axis.
+            such as a flat field, may be given without that axis,
+            or with a single element along it.
+            If charge diffuses between the pixels, it is the same in each of
+            the :attr:`num_pixel` pixels of the sensor along that axis,
+            and :attr:`num_pixel` must be set.
         direction
             The cosine of the refracted angle inside the light-sensitive region,
             matching the value passed to :meth:`expose`.
@@ -783,8 +811,11 @@ class AbstractImagingSensor(
             bin *edges* the result is computed on, not the centers,
             even if `integrate` is :obj:`True`.
             An image which does not vary along an axis of the pixel grid,
-            such as a flat field, is the same in each of the
-            :attr:`num_pixel` pixels of the sensor along that axis.
+            such as a flat field, may be given without that axis,
+            or with a single element along it.
+            If charge diffuses between the pixels, it is the same in each of
+            the :attr:`num_pixel` pixels of the sensor along that axis,
+            and :attr:`num_pixel` must be set.
         direction
             The cosine of the refracted angle inside the light-sensitive region,
             matching the value passed to :meth:`expose`.
