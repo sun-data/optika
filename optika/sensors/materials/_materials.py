@@ -1698,7 +1698,7 @@ def _vmr_signal(
         cce_backsurface=cce_backsurface,
     )
 
-    F = fano_factor(wavelength)
+    F = fano_factor(wavelength, temperature)
 
     result = 0
 
@@ -2494,7 +2494,7 @@ def _covariance_signal(
         depth_break=thickness_implant,
     )
 
-    F = fano_factor(wavelength)
+    F = fano_factor(wavelength, temperature)
     unit = u.electron / u.photon
 
     return na.FunctionArray(

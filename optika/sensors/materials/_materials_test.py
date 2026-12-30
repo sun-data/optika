@@ -1003,6 +1003,56 @@ def test_covariance_signal(
     assert num > 1
 
 
+@pytest.mark.parametrize("temperature", [150, 223, 300] * u.K)
+def test_vmr_signal_temperature(temperature: u.Quantity) -> None:
+    """
+    If every electron is collected, the variance-to-mean ratio of the signal
+    is the quantum yield plus the Fano factor,
+    both at the temperature of the sensor.
+    """
+    wavelength = na.geomspace(100, 5000, axis="wavelength", num=11) * u.AA
+
+    result = optika.sensors.vmr_signal(
+        wavelength=wavelength,
+        cce_backsurface=1,
+        temperature=temperature,
+    )
+
+    iqy = optika.sensors.quantum_yield_ideal(wavelength, temperature)
+    fano = optika.sensors.fano_factor(wavelength, temperature)
+    assert np.allclose(result, (iqy + fano) * u.photon)
+
+
+@pytest.mark.parametrize("temperature", [150, 223, 300] * u.K)
+def test_covariance_signal_temperature(temperature: u.Quantity) -> None:
+    """
+    If every electron is collected, the covariances of a pixel with itself
+    and with each of the pixels around it add up to the variance of the
+    electrons of a photon, the quantum yield times its sum with the Fano
+    factor, both at the temperature of the sensor.
+    """
+    wavelength = na.geomspace(100, 5000, axis="wavelength", num=11) * u.AA
+    axis_kernel = ("kernel_x", "kernel_y")
+
+    result = optika.sensors.covariance_signal(
+        wavelength=wavelength,
+        axis_x=axis_kernel[0],
+        axis_y=axis_kernel[1],
+        thickness_substrate=14 * u.um,
+        diffusion=optika.sensors.diffusion.SlabDiffusionModel(
+            thickness_depletion=7 * u.um,
+        ),
+        width_pixel=15 * u.um,
+        cce_backsurface=1,
+        temperature=temperature,
+    )
+
+    iqy = optika.sensors.quantum_yield_ideal(wavelength, temperature)
+    fano = optika.sensors.fano_factor(wavelength, temperature)
+    total = result.outputs.sum(axis_kernel)
+    assert np.allclose(total, iqy * (iqy + fano) * u.photon)
+
+
 def test_covariance_signal_zero_pixels() -> None:
     """
     A pixel of zero width turns off the effect of diffusion,
