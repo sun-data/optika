@@ -2292,18 +2292,22 @@ class AbstractSequentialSystem(
         axis_pupil: None | tuple[str, str] = None,
         normalized_field: bool = True,
         normalized_pupil: bool = True,
+        seed: None | int = None,
     ) -> na.AbstractScalar:
         """
         Compute the RMS radius of the spot which each field position makes on
         the sensor.
 
-        Each spot is traced through a grid of positions on the pupil, and its
-        radius is measured from its centroid, so that the result is the size
-        of the spot and not where it lands. The rays are weighted by their
-        intensity on the sensor, the throughput of the system along each ray,
-        so that a part of the pupil which passes less light counts for less,
-        in the centroid as well as in the radius. The result is the geometric
-        size of the spot, without diffraction.
+        Each spot is traced through the cells of a grid on the pupil, by
+        :meth:`rayfunction_from_pupil_vertices`, and its radius is measured
+        from its centroid, so that the result is the size of the spot and not
+        where it lands. The rays are weighted by their intensity on the
+        sensor, the area of the pupil cell each stands for times the
+        throughput of the system along it, so that a part of the pupil which
+        is sampled more densely does not count for more, and a part which
+        passes less light counts for less, in the centroid as well as in the
+        radius. The result is the geometric size of the spot, without
+        diffraction.
 
         The rays are traced with the sensor left open, so that a spot which
         straddles the edge of the sensor is measured whole rather than by the
@@ -2327,23 +2331,29 @@ class AbstractSequentialSystem(
             units.
             If :obj:`None` (the default), ``self.grid_input.field`` is used.
         pupil
-            The positions on the pupil to trace for each spot, in either
-            normalized or physical units.
-            If :obj:`None` (the default), ``self.grid_input.pupil`` is used.
+            The **vertices** of the grid of pupil cells to trace each spot
+            through, in either normalized or physical units.
+            If :obj:`None` (the default), :math:`12 \\times 12` vertices
+            spanning the normalized pupil, so :math:`11 \\times 11` cells,
+            which is the grid :meth:`area_effective` uses when given none.
         axis_pupil
-            The two logical axes of the pupil positions to measure each spot
+            The two logical axes of the pupil grid to measure each spot
             over.
-            If :obj:`None` (the default) and `pupil` is :obj:`None`,
-            :attr:`axis_pupil` is used.
-            If that is :obj:`None` too, or if `pupil` is given, the pupil
-            positions should vary along only two axes other than those of
-            :attr:`shape`, the wavelengths, and the field positions.
+            If :obj:`None` (the default), the pupil grid should vary along
+            only two axes other than those of :attr:`shape`, the
+            wavelengths, and the field positions.
         normalized_field
             A boolean flag indicating whether the `field` parameter is given
             in normalized or physical units.
         normalized_pupil
             A boolean flag indicating whether the `pupil` parameter is given
             in normalized or physical units.
+        seed
+            The seed of the draw which places a ray at a point drawn
+            uniformly inside each pupil cell, drawn afresh at every
+            wavelength and field position.
+            If :obj:`None` (the default), each ray is traced through the
+            center of its cell instead.
 
         Examples
         --------
@@ -2380,16 +2390,18 @@ class AbstractSequentialSystem(
                 grid_input=optika.vectors.ObjectVectorArray(
                     wavelength=500 * u.nm,
                     field=0,
-                    pupil=na.Cartesian2dVectorLinearSpace(
-                        start=-1,
-                        stop=1,
-                        axis=na.Cartesian2dVectorArray("pupil_x", "pupil_y"),
-                        num=21,
-                    ),
+                    pupil=0,
                 ),
             )
 
-            system.radius_spot().to(u.um)
+            system.radius_spot(
+                pupil=na.Cartesian2dVectorLinearSpace(
+                    start=-1,
+                    stop=1,
+                    axis=na.Cartesian2dVectorArray("pupil_x", "pupil_y"),
+                    num=22,
+                ),
+            ).to(u.um)
         """
         if self.sensor is None:
             raise ValueError(
@@ -2398,30 +2410,32 @@ class AbstractSequentialSystem(
 
         grid = self.grid_input
 
-        if (axis_pupil is None) and (pupil is None):
-            axis_pupil = self.axis_pupil
+        if pupil is None:
+            pupil = self._pupil_vertices_default
 
         # The field and the wavelengths are often a single point or a line,
         # which :meth:`_normalize_axis_field` would reject for not varying
         # along two axes, so all of their axes are passed, which are only
-        # needed to tell which axes of the pupil positions are not their own.
+        # needed to tell which axes of the pupil grid are not their own.
         axis_pupil = self._normalize_axis_pupil(
             axis_pupil=axis_pupil,
             axis_field=tuple(na.shape(grid.field if field is None else field)),
             axis_wavelength=tuple(
                 na.shape(grid.wavelength if wavelength is None else wavelength)
             ),
-            pupil=grid.pupil if pupil is None else pupil,
+            pupil=pupil,
         )
 
         surfaces = self.surfaces_all
-        rays = self._rayfunction(
+        rays = self._rayfunction_from_pupil_vertices(
             surfaces=self._surfaces_with_open(surfaces, {len(surfaces) - 1}),
             wavelength=wavelength,
             field=field,
             pupil=pupil,
+            axis_pupil=axis_pupil,
             normalized_field=normalized_field,
             normalized_pupil=normalized_pupil,
+            seed=seed,
         ).outputs
 
         position = rays.position.xy
@@ -3575,6 +3589,315 @@ class AbstractSequentialSystem(
         rayfunction.outputs = rays
 
         return rayfunction
+
+    def rayfunction_from_pupil_vertices(
+        self,
+        intensity: None | float | u.Quantity | na.AbstractScalar = None,
+        wavelength: None | u.Quantity | na.AbstractScalar = None,
+        field: None | na.AbstractCartesian2dVectorArray = None,
+        pupil: None | na.AbstractCartesian2dVectorArray = None,
+        axis_pupil: None | tuple[str, str] = None,
+        normalized_field: bool = True,
+        normalized_pupil: bool = True,
+        seed: None | int = None,
+        efficiency: bool = True,
+    ) -> optika.rays.RayFunctionArray:
+        """
+        Similar to :meth:`rayfunction`, except that `pupil` is the vertices
+        of a grid of cells, one ray is traced through each cell, and every
+        ray carries the area of its own cell.
+
+        :meth:`rayfunction` traces exactly the pupil positions it is given
+        and gives every ray the same intensity, which is the right weight
+        only if the positions are spread evenly over the entrance pupil.
+        A normalized pupil seldom is: it is stretched onto the entrance pupil
+        of each field position, and a grid which is uniform in normalized
+        coordinates is denser wherever the pupil is narrower, most of all in
+        polar coordinates.
+        Here each ray is weighted by the physical area of the cell it stands
+        for, so that a sum over the pupil axes of any quantity times
+        :attr:`~optika.rays.AbstractRayVectorArray.intensity` is an integral
+        over the entrance pupil, however the grid was laid out.
+
+        If the object is at a finite distance, the pupil coordinates are the
+        directions of the rays leaving it, and the area of a cell is its
+        extent in those two angles instead.
+
+        The wavelengths and the field positions are points, as they are for
+        :meth:`rayfunction`.
+        The result has one element fewer than `pupil` along each of the two
+        pupil axes.
+
+        Parameters
+        ----------
+        intensity
+            The irradiance of the input rays, the energy per unit area of
+            the entrance pupil, or per unit of its angular extent if the
+            object is at a finite distance.
+            The intensity of each ray is this times the area of its pupil
+            cell, times the throughput of the system if `efficiency` is set.
+            If :obj:`None` (the default), the irradiance is unity, and the
+            intensity of each ray is an area.
+        wavelength
+            The wavelengths of the input rays.
+            If :obj:`None` (the default), ``self.grid_input.wavelength``
+            will be used.
+        field
+            The field positions of the input rays, in either normalized or
+            physical units.
+            If :obj:`None` (the default), ``self.grid_input.field``
+            will be used.
+        pupil
+            The **vertices** of the pupil grid, in either normalized or
+            physical units.
+            If :obj:`None` (the default), :math:`12 \\times 12` vertices
+            spanning the normalized pupil, so :math:`11 \\times 11` cells,
+            which is the grid :meth:`area_effective` uses when given none.
+        axis_pupil
+            The two logical axes of the pupil grid.
+            If :obj:`None` (the default), `pupil` should vary along only two
+            axes other than those of :attr:`shape`, the wavelengths, and the
+            field positions.
+        normalized_field
+            A boolean flag indicating whether the `field` parameter is given
+            in normalized or physical units.
+        normalized_pupil
+            A boolean flag indicating whether the `pupil` parameter is given
+            in normalized or physical units.
+            If neither it nor `normalized_field` is set, the stops are not
+            solved for, and the system does not need to have any.
+        seed
+            The seed of the draw which places a ray at a point drawn
+            uniformly inside each pupil cell, drawn afresh at every
+            wavelength and field position.
+            If :obj:`None` (the default), each ray is traced through the
+            center of its cell instead, which is the same pupil position at
+            every field position.
+        efficiency
+            A boolean flag indicating whether to accumulate the efficiency of
+            each surface into
+            :attr:`~optika.rays.AbstractRayVectorArray.intensity`.
+            If :obj:`False`, the intensity of each ray is the irradiance
+            times the area of its pupil cell and nothing else.
+
+        Raises
+        ------
+        ValueError
+            If `axis_pupil` is not two different axes of `pupil`.
+
+        See Also
+        --------
+        rayfunction : Traces exactly the given pupil positions, with every
+            ray given the same intensity.
+        area_effective : The integral of these intensities over the pupil,
+            fit as a function of wavelength.
+
+        Examples
+        --------
+        The centroid and RMS radius of the spot which a spherical mirror
+        makes at its paraxial focus, with each ray weighted by the area of
+        the pupil it stands for.
+
+        .. jupyter-execute::
+
+            import numpy as np
+            import astropy.units as u
+            import named_arrays as na
+            import optika
+
+            system = optika.systems.SequentialSystem(
+                surfaces=[
+                    optika.surfaces.Surface(
+                        name="mirror",
+                        sag=optika.sags.SphericalSag(-200 * u.mm),
+                        material=optika.materials.Mirror(),
+                        aperture=optika.apertures.CircularAperture(20 * u.mm),
+                        is_pupil_stop=True,
+                        transformation=na.transformations.Cartesian3dTranslation(
+                            z=100 * u.mm,
+                        ),
+                    ),
+                ],
+                sensor=optika.sensors.ImagingSensor(
+                    name="sensor",
+                    width_pixel=15 * u.um,
+                    axis_pixel=na.Cartesian2dVectorArray("detector_x", "detector_y"),
+                    timedelta_exposure=1 * u.s,
+                    num_pixel=na.Cartesian2dVectorArray(128, 128),
+                    is_field_stop=True,
+                ),
+                grid_input=optika.vectors.ObjectVectorArray(
+                    wavelength=500 * u.nm,
+                    field=0,
+                    pupil=0,
+                ),
+            )
+
+            axis_pupil = ("pupil_x", "pupil_y")
+
+            rays = system.rayfunction_from_pupil_vertices(
+                pupil=na.Cartesian2dVectorLinearSpace(
+                    start=-1,
+                    stop=1,
+                    axis=na.Cartesian2dVectorArray(*axis_pupil),
+                    num=22,
+                ),
+            ).outputs
+
+            weight = np.where(rays.unvignetted, rays.intensity, 0)
+
+            # The sum of the weights is the area of the entrance pupil
+            area = weight.sum(axis_pupil)
+
+            position = rays.position.xy
+            centroid = (weight * position).sum(axis_pupil) / area
+            offset = position - centroid
+            radius = np.sqrt((weight * offset.length**2).sum(axis_pupil) / area)
+
+            area.to(u.mm**2), radius.to(u.um)
+        """
+        return self._rayfunction_from_pupil_vertices(
+            surfaces=self.surfaces_all,
+            intensity=intensity,
+            wavelength=wavelength,
+            field=field,
+            pupil=pupil,
+            axis_pupil=axis_pupil,
+            normalized_field=normalized_field,
+            normalized_pupil=normalized_pupil,
+            seed=seed,
+            efficiency=efficiency,
+        )
+
+    def _rayfunction_from_pupil_vertices(
+        self,
+        surfaces: Sequence[optika.propagators.AbstractRayPropagator],
+        intensity: None | float | u.Quantity | na.AbstractScalar = None,
+        wavelength: None | u.Quantity | na.AbstractScalar = None,
+        field: None | na.AbstractCartesian2dVectorArray = None,
+        pupil: None | na.AbstractCartesian2dVectorArray = None,
+        axis_pupil: None | tuple[str, str] = None,
+        normalized_field: bool = True,
+        normalized_pupil: bool = True,
+        seed: None | int = None,
+        efficiency: bool = True,
+    ) -> optika.rays.RayFunctionArray:
+        """
+        :meth:`rayfunction_from_pupil_vertices` through the given sequence
+        of surfaces rather than through :attr:`surfaces_all`; see
+        :meth:`_raytrace`.
+
+        Parameters
+        ----------
+        surfaces
+            The surfaces to propagate the rays through, in order.
+
+        See :meth:`rayfunction_from_pupil_vertices` for the others.
+        """
+        grid_input = self.grid_input
+
+        if wavelength is None:
+            wavelength = grid_input.wavelength
+        if field is None:
+            field = grid_input.field
+        if pupil is None:
+            pupil = self._pupil_vertices_default
+
+        # The field and the wavelengths are often a single point or a line,
+        # so all of their axes are passed, which are only needed to tell
+        # which axes of the pupil grid are not their own.
+        axis_pupil = self._normalize_axis_pupil(
+            axis_pupil=axis_pupil,
+            axis_field=tuple(na.shape(field)),
+            axis_wavelength=tuple(na.shape(wavelength)),
+            pupil=pupil,
+        )
+
+        # A name the grid does not carry would be dropped without a word,
+        # and leave cells with no area.
+        axes = set(axis_pupil)
+        if len(axis_pupil) != 2 or len(axes) != 2 or not axes <= set(pupil.shape):
+            raise ValueError(
+                "`axis_pupil` must be two different axes of `pupil`, "
+                f"got {axis_pupil} for a grid with axes {tuple(pupil.shape)}."
+            )
+
+        # A random position is drawn in every cell at every wavelength and
+        # field position, for the reasons given in
+        # :meth:`_rayfunction_stratified`.  The centers are the same
+        # everywhere, so they are left with the shape of the grid.
+        samples = pupil
+        if seed is not None:
+            samples = samples.broadcast_to(
+                na.broadcast_shapes(
+                    self.shape,
+                    na.shape(wavelength),
+                    na.shape(field),
+                    na.shape(pupil),
+                ),
+            )
+        samples = samples.cell_centers(
+            axis=axis_pupil,
+            random=seed is not None,
+            seed=seed,
+        )
+
+        if normalized_field or normalized_pupil:
+            rayfunction_stops, pupil_fit = self._stops_and_pupil_fit(
+                wavelength,
+                normalized_pupil,
+            )
+
+            # The samples are placed in the coordinates the grid was given
+            # in and only then made physical, so that a normalized pupil is
+            # mapped onto the entrance pupil of each ray's own field
+            # position.
+            grid = self._denormalize_grid_from_rays(
+                grid=optika.vectors.ObjectVectorArray(
+                    wavelength=wavelength,
+                    field=field,
+                    pupil=samples,
+                ),
+                rayfunction_stops=rayfunction_stops,
+                pupil_fit=pupil_fit,
+                normalized_field=normalized_field,
+                normalized_pupil=normalized_pupil,
+            )
+            wavelength = grid.wavelength
+            field = grid.field
+            samples = grid.pupil
+
+            # the vertices of every pupil cell, mapped onto that same
+            # entrance pupil, give the area each ray stands for
+            area = self._area_pupil_cells(
+                wavelength=wavelength,
+                field=field,
+                pupil=pupil,
+                axis_pupil=axis_pupil,
+                rayfunction_stops=rayfunction_stops,
+                pupil_fit=pupil_fit,
+                normalized_pupil=normalized_pupil,
+            )
+
+        else:
+            # A grid which is physical already needs neither stop, so they
+            # are not solved for, as :meth:`rayfunction` does not, and a
+            # system without them can still be traced.
+            area = np.abs(pupil.volume_cell(axis=axis_pupil))
+
+        if intensity is not None:
+            area = intensity * area
+
+        return self._rayfunction(
+            surfaces=surfaces,
+            intensity=area,
+            wavelength=wavelength,
+            field=field,
+            pupil=samples,
+            normalized_field=False,
+            normalized_pupil=False,
+            efficiency=efficiency,
+        )
 
     @functools.cached_property
     def rayfunction_default(self) -> optika.rays.RayFunctionArray:
@@ -6529,6 +6852,9 @@ class AbstractSequentialSystem(
         figsize: tuple[float, float] = (8, 6),
         s: float = 5,
         cmap: None | str | plt.Colormap = None,
+        pupil: None | na.AbstractCartesian2dVectorArray = None,
+        normalized_pupil: bool = True,
+        seed: None | int = None,
     ) -> tuple[
         plt.Figure,
         plt.Axes,
@@ -6537,20 +6863,46 @@ class AbstractSequentialSystem(
         Create a spot diagram of the rays at each field point to inspect
         the performance of this optical system.
 
+        Each spot is traced through the cells of a grid on the pupil, by
+        :meth:`rayfunction_from_pupil_vertices`, at the wavelengths and
+        field positions of :attr:`grid_input`.
+        The area of each marker is proportional to the intensity of its ray,
+        the area of the pupil cell it stands for times the throughput of the
+        system along it, so that a part of the pupil which is sampled more
+        densely is drawn with smaller markers rather than more ink.
+        Each spot is drawn about its centroid, weighted the same way.
+
         Parameters
         ----------
         figsize
             The size of the returned figure in inches.
         s
-            The marker size in points squared.
+            The marker size in points squared, of the brightest ray of each
+            spot.
         cmap
             The colormap used to map scalar data to colors.
+        pupil
+            The **vertices** of the grid of pupil cells to trace each spot
+            through, in either normalized or physical units.
+            If :obj:`None` (the default), :math:`12 \\times 12` vertices
+            spanning the normalized pupil, so :math:`11 \\times 11` cells,
+            which is the grid :meth:`area_effective` uses when given none.
+        normalized_pupil
+            A boolean flag indicating whether the `pupil` parameter is given
+            in normalized or physical units.
+        seed
+            The seed of the draw which places a ray at a point drawn
+            uniformly inside each pupil cell, drawn afresh at every
+            wavelength and field position.
+            If :obj:`None` (the default), each ray is traced through the
+            center of its cell instead.
         """
         grid = self.grid_input
 
         wavelength = na.as_named_array(grid.wavelength)
         field = grid.field
-        pupil = grid.pupil
+        if pupil is None:
+            pupil = self._pupil_vertices_default
 
         axis_wavelength = self.axis_wavelength_
 
@@ -6573,15 +6925,32 @@ class AbstractSequentialSystem(
         axis_field = (axis_field_x, axis_field_y)
 
         axis_pupil = self._normalize_axis_pupil(
-            axis_pupil=self.axis_pupil,
+            axis_pupil=None,
             axis_field=axis_field,
             axis_wavelength=axis_wavelength,
             pupil=pupil,
         )
 
-        rays = self.rayfunction_default.outputs
+        rayfunction = self.rayfunction_from_pupil_vertices(
+            pupil=pupil,
+            axis_pupil=axis_pupil,
+            normalized_pupil=normalized_pupil,
+            seed=seed,
+        )
+        rays = rayfunction.outputs
         position = rays.position.to(u.um)
-        position_relative = position - position.mean(axis_pupil)
+
+        # The centroid of a spot none of whose rays pass is NaN, as it is
+        # for :meth:`radius_spot`, and nothing of it is drawn.
+        weight = np.where(rays.unvignetted, rays.intensity, 0)
+        total = weight.sum(axis_pupil)
+        total = np.where(total > 0, total, np.nan)
+        centroid = (weight * position).sum(axis_pupil) / total
+        position_relative = position - centroid
+
+        brightest = weight.max(axis_pupil)
+        brightest = np.where(brightest > 0, brightest, np.nan)
+        size = s * na.value(weight / brightest)
 
         with astropy.visualization.quantity_support():
             fig, ax = na.plt.subplots(
@@ -6608,7 +6977,7 @@ class AbstractSequentialSystem(
                 position_relative.x,
                 position_relative.y,
                 ax=ax,
-                s=s,
+                s=size,
                 where=rays.unvignetted,
                 c=self.grid_input.wavelength.value,
                 colorizer=colorizer,
@@ -6622,7 +6991,7 @@ class AbstractSequentialSystem(
             na.plt.set_xlabel(f"$x$ ({position.x.unit:latex_inline})", ax=ax_lower)
             na.plt.set_ylabel(f"$y$ ({position.y.unit:latex_inline})", ax=ax_left)
 
-            angle = self.rayfunction_default.inputs.field
+            angle = rayfunction.inputs.field
 
             angle_x = angle.x
             angle_y = angle.y
