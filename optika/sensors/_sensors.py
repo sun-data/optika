@@ -9,6 +9,7 @@ import numpy as np
 import astropy.units as u
 import named_arrays as na
 import optika
+from .diffusion._models import _pixel_vector
 from .materials import AbstractSensorMaterial, IdealSensorMaterial
 
 __all__ = [
@@ -549,11 +550,10 @@ class AbstractImagingSensor(
             The cosine of the refracted angle inside the light-sensitive
             region, as produced by :meth:`collect`.
         """
-        width = self.width_pixel
-        if not isinstance(width, na.AbstractCartesian2dVectorArray):
-            width = na.Cartesian2dVectorArray(width, width)
+        width = _pixel_vector(self.width_pixel)
 
         def sinc(x: na.AbstractScalar) -> na.AbstractScalar:
+            """The transfer function of a pixel, for cycles per pixel."""
             x = np.pi * x.to(u.dimensionless_unscaled).value
             zero = x == 0
             x_safe = np.where(zero, 1, x)

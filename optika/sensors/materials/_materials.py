@@ -4113,26 +4113,16 @@ class AbstractBackIlluminatedSiliconSensorMaterial(
         frequency: na.AbstractCartesian2dVectorArray,
         direction: float | na.AbstractScalar = 1,
     ) -> na.AbstractScalar:
-        # `direction` is inside the substrate, as in `kernel`, so the absorption
-        # is found the same way `kernel_signal` finds it there
-        n_substrate = self._chemical.n(wavelength)
-        direction_substrate = optika.materials.snells_law_scalar(
-            cos_incidence=direction,
-            index_refraction=n_substrate,
-            index_refraction_new=n_substrate,
-        )
-        absorption = absorption_effective(
-            wavelength=wavelength,
-            n_substrate=n_substrate,
-            direction_substrate=direction_substrate,
-        )
+        # the cloud is transformed before the pixels integrate it, so it
+        # takes the model of diffusion whatever the width of a pixel
+        arguments = self._arguments(wavelength, direction, width_pixel=None)
         return _mtf_signal(
             frequency=frequency,
-            absorption=absorption,
-            thickness_implant=self.thickness_implant,
-            thickness_substrate=self.thickness_substrate,
+            absorption=arguments["absorption"],
+            thickness_implant=arguments["thickness_implant"],
+            thickness_substrate=arguments["thickness_substrate"],
             diffusion=self.diffusion,
-            cce_backsurface=self.cce_backsurface,
+            cce_backsurface=arguments["cce_backsurface"],
         )
 
     def kernel_covariance(

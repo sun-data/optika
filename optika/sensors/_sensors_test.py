@@ -216,6 +216,68 @@ class AbstractTestAbstractImagingSensor(
             material = a.material.mtf(wavelength, frequency)
             assert np.allclose(result, pixel * material, rtol=1e-12, atol=1e-15)
 
+    def test_mtf_rectangular(self, a: optika.sensors.AbstractImagingSensor) -> None:
+        """
+        The MTF of a sensor with rectangular pixels vanishes at the sampling
+        frequency of the pixels along each axis,
+        and not at that of the other axis.
+        """
+        wavelength = 550 * u.nm
+        width = na.Cartesian2dVectorArray(10, 20) * u.um
+        a = dataclasses.replace(a, width_pixel=width)
+
+        along_x = na.Cartesian2dVectorArray(1 / width.x, 0 / u.mm)
+        along_y = na.Cartesian2dVectorArray(0 / u.mm, 1 / width.y)
+        assert np.allclose(a.mtf(wavelength, along_x), 0, atol=1e-15)
+        assert np.allclose(a.mtf(wavelength, along_y), 0, atol=1e-15)
+
+        swapped_x = na.Cartesian2dVectorArray(1 / width.y, 0 / u.mm)
+        swapped_y = na.Cartesian2dVectorArray(0 / u.mm, 1 / width.x)
+        material = a.material.mtf(wavelength, swapped_x)
+        assert np.allclose(a.mtf(wavelength, swapped_x), 2 / np.pi * material)
+        assert np.allclose(a.mtf(wavelength, swapped_y), 0, atol=1e-15)
+
+    def test_mtf_kernel(self, a: optika.sensors.AbstractImagingSensor) -> None:
+        """
+        The transform of the kernel of the sensor, at a frequency along
+        neither axis of its pixels, is its MTF times the transfer function of
+        a pixel once more, for the position of each photon within its pixel,
+        summed over the frequencies which the pixels fold onto each other
+        along both axes.
+
+        The charge which does not spread, if any, has an MTF of one at every
+        frequency, so its share of the sum, which converges slowly, is added
+        whole, as the MTF of the material at a frequency far beyond the others.
+        """
+        wavelength = 550 * u.nm
+        width = a.width_pixel
+        kernel = a.kernel(wavelength, *_axis_kernel)
+        shape = kernel.outputs / kernel.outputs.sum(_axis_kernel)
+
+        frequency = na.Cartesian2dVectorArray(20, 12) / u.mm
+        phase = frequency.x * kernel.inputs.x + frequency.y * kernel.inputs.y
+        phase = -2 * np.pi * (phase * width).to(u.dimensionless_unscaled).value
+        result = (shape * np.exp(1j * phase)).sum(_axis_kernel)
+
+        fold = na.Cartesian2dVectorArray(
+            x=frequency.x + na.arange(-60, 61, axis="fold_x") / width,
+            y=frequency.y + na.arange(-60, 61, axis="fold_y") / width,
+        )
+        cycles = (fold * width).to(u.dimensionless_unscaled).value
+
+        def sinc(x: na.AbstractScalar) -> na.AbstractScalar:
+            """The transfer function of a pixel, for cycles per pixel."""
+            zero = x == 0
+            x = np.pi * np.where(zero, 1, x)
+            return np.where(zero, 1, np.sin(x) / x)
+
+        pixel = np.abs(sinc(cycles.x) * sinc(cycles.y))
+        sharp = a.material.mtf(wavelength, 1e9 * frequency)
+        expected = (pixel * a.mtf(wavelength, fold)).sum(("fold_x", "fold_y"))
+        expected = expected + (1 - np.square(pixel).sum()) * sharp
+
+        assert np.allclose(result, expected, rtol=0, atol=2e-6)
+
     def test_kernel_variance(self, a: optika.sensors.AbstractImagingSensor) -> None:
         wavelength = 550 * u.nm
         kernel = a.kernel(wavelength, *_axis_kernel)
