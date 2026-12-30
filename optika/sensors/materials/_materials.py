@@ -1164,6 +1164,13 @@ def signal(
         along which electrons diffuse.
         Only used if `diffusion` is given, and then required unless the
         pixels have zero width.
+        Photons which lack one of these axes, as `wavelength` and `absorption`
+        do, are the same in every pixel along it, without end.
+        The `expected` method then loses no charge past an edge along that
+        axis, and its result lacks the axis too.
+        The `monte-carlo` method refuses them if charge diffuses between
+        pixels, since it draws the electrons measured in each pixel together
+        with those of the pixels around it.
     wrap
         Controls how diffused charge is treated at the edges of the pixel grid.
         If :obj:`False` (the default), charge that diffuses past the edge of the
@@ -2411,6 +2418,13 @@ def _spread(
     as is what the transpose collects in it,
     and it takes no part in placing the nodes.
 
+    Values which lack an axis of the pixel grid, as the absorption coefficient
+    does, are the same in every pixel along it, without end.
+    Each pixel then receives from the pixels around it along that axis what it
+    loses to them, so the kernel is summed along that axis,
+    no charge is lost past an edge along it,
+    and the result lacks the axis too.
+
     Parameters
     ----------
     values
@@ -2481,6 +2495,14 @@ def _spread(
                 f"{axis_xy}, got {optika.shape(value)}."
             )
 
+    # the values are the same in every pixel along an axis of the grid which
+    # nothing varies along, and vary along the others as the grid does
+    axis_uniform = tuple(axis for axis in axis_xy if axis not in shape)
+    shape_values = na.shape(values)
+    shape_grid = {axis: shape.get(axis, 1) for axis in axis_xy}
+    if any(shape_values.get(axis) != shape_grid[axis] for axis in axis_xy):
+        values = na.broadcast_to(values, shape_values | shape_grid)
+
     axis_kernel = ("_kernel_x", "_kernel_y")
     num = diffusion._num_kernel(None, thickness_substrate, width_pixel)
 
@@ -2533,6 +2555,11 @@ def _spread(
         table = _interpolate_kernel(kernel_fraction, axis_kernel)
         position = (position - lower) / np.where(width > 0, width, 1)
 
+    for axis_grid, axis_offset in zip(axis_xy, axis_kernel):
+        if axis_grid in axis_uniform:
+            # each pixel receives what the pixels around it along this axis lose
+            table = np.sum(table, axis=axis_offset, keepdims=True)
+
     iqy = quantum_yield_ideal(
         wavelength=wavelength,
         temperature=temperature,
@@ -2547,6 +2574,8 @@ def _spread(
         transpose=transpose,
         position=position,
     )
+    if axis_uniform:
+        result = result[{axis: 0 for axis in axis_uniform}]
 
     return iqy * result if transpose else result
 
@@ -2558,24 +2587,6 @@ class AbstractSensorMaterial(
     """
     An interface representing the light-sensitive material of an imaging sensor.
     """
-
-    def _diffuses(
-        self,
-        width_pixel: (
-            None | u.Quantity | na.AbstractScalar | na.AbstractCartesian2dVectorArray
-        ),
-    ) -> bool:
-        """
-        Whether charge diffuses between pixels of the given size in this
-        material, which it does not unless a subclass says otherwise.
-
-        Parameters
-        ----------
-        width_pixel
-            The physical size of each pixel,
-            or :obj:`None` if the sensor is not resolved into pixels.
-        """
-        return False
 
     @abc.abstractmethod
     def signal(
@@ -2615,6 +2626,13 @@ class AbstractSensorMaterial(
             along which charge diffuses.
             Required with `width_pixel` if the material has a model of charge
             diffusion, unless the pixels have zero width.
+            Photons which lack one of these axes, as `wavelength` and
+            `direction` do, are the same in every pixel along it, without end,
+            so no charge is lost past an edge along it,
+            and the result lacks the axis too.
+            Noise cannot be added to them if charge diffuses between pixels,
+            since the noise of each pixel is drawn together with that of the
+            pixels around it.
         noise
             Whether to add noise to the result.
         wrap
@@ -3120,14 +3138,6 @@ class AbstractBackIlluminatedSiliconSensorMaterial(
         A model of the lateral diffusion of charge in this sensor,
         or :obj:`None` if charge does not diffuse.
         """
-
-    def _diffuses(
-        self,
-        width_pixel: (
-            None | u.Quantity | na.AbstractScalar | na.AbstractCartesian2dVectorArray
-        ),
-    ) -> bool:
-        return _spreads(self.diffusion, width_pixel)
 
     def width_charge_diffusion(
         self,

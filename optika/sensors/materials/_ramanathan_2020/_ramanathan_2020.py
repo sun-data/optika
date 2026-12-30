@@ -590,6 +590,9 @@ def electrons_measured(
         along which electrons diffuse.
         Only used if `diffusion` is given, and then required unless the
         pixels have zero width.
+        The photons must then vary along both of them,
+        since the electrons measured in each pixel are drawn together with
+        those of the pixels around it.
     wrap
         Controls how diffused charge is treated at the edges of the pixel grid.
         If :obj:`False` (the default), charge that diffuses past the edge of the
@@ -666,7 +669,9 @@ def electrons_measured(
     if thickness_substrate is None:
         thickness_substrate = _thickness_substrate
 
-    if _spreads(diffusion, width_pixel):
+    spreads = _spreads(diffusion, width_pixel)
+
+    if spreads:
         if axis_xy is None:
             raise ValueError("`axis_xy` must be given with `diffusion`.")
         parameters = diffusion._parameters_monte_carlo(thickness_substrate)
@@ -703,6 +708,20 @@ def electrons_measured(
         cce_backsurface=cce_backsurface,
         temperature=temperature,
     )
+
+    shape = na.broadcast_shapes(*map(na.shape, arrays.values()), shape_random)
+    if axis_xy is not None and not set(axis_xy) <= set(shape):
+        if spreads:
+            raise ValueError(
+                f"`photons_absorbed` must vary along both axes of the pixel "
+                f"grid, {axis_xy}, if charge diffuses between pixels, "
+                f"since the electrons measured in each pixel are drawn "
+                f"together with those of the pixels around it, "
+                f"got a shape of {shape}."
+            )
+        # the electrons stay in the pixel of their photon, which needs no grid
+        axis_xy = None
+
     options = dict(
         axis_xy=axis_xy,
         wrap=wrap,

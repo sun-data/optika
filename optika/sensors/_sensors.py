@@ -366,55 +366,62 @@ class AbstractImagingSensor(
             (axis_wavelength,) = shape_wavelength
         return axis_wavelength
 
-    def _pixels_broadcast(
+    def _pixels_uniform(
         self,
         image: na.AbstractScalar | u.Quantity,
-    ) -> na.AbstractScalar:
+    ) -> tuple[na.AbstractScalar | u.Quantity, tuple[str, ...]]:
         """
-        An image broadcast along each axis of the pixel grid,
-        :attr:`axis_pixel`, which it does not vary along,
-        to the number of pixels of the sensor along that axis,
-        if charge diffuses between the pixels,
-        so that an image which is the same in every pixel, such as a flat
-        field, covers the whole sensor and loses the charge which diffuses
-        past its edges.
+        An image without the axes of the pixel grid, :attr:`axis_pixel`,
+        which it has a single element along, and the names of those axes.
 
-        An image does not vary along an axis which it lacks,
-        or which it has a single element along.
-        If charge does not diffuse between the pixels, each pixel keeps its
-        own charge, and the image is returned as it is.
+        An image with a single element along an axis of the pixel grid does
+        not vary along it, like an image which lacks the axis,
+        and the :attr:`material` takes an image which lacks an axis to be the
+        same in every pixel along it, without end.
+        An axis which the sensor itself has a single pixel along is kept,
+        since an image along it covers the whole sensor.
 
         Parameters
         ----------
         image
             The values of an image in each pixel.
         """
-        if not self.material._diffuses(self.width_pixel):
-            return image
-
         shape = na.shape(image)
-        axis_uniform = [
+        num_pixel = self.num_pixel
+        num = (None, None) if num_pixel is None else (num_pixel.x, num_pixel.y)
+        axis_uniform = tuple(
             axis
-            for axis in (self.axis_pixel.x, self.axis_pixel.y)
-            if shape.get(axis, 1) == 1
-        ]
-        if not axis_uniform:
-            return image
+            for axis, num_axis in zip((self.axis_pixel.x, self.axis_pixel.y), num)
+            if shape.get(axis) == 1 and num_axis != 1
+        )
+        if axis_uniform:
+            image = image[{axis: 0 for axis in axis_uniform}]
+        return image, axis_uniform
 
-        if self.num_pixel is None:
-            raise ValueError(
-                f"`num_pixel` must be set to expose an image which does not "
-                f"vary along the axes {axis_uniform} of the pixel grid, "
-                f"since charge diffuses between the pixels of this sensor, "
-                f"got an image of shape {shape}."
-            )
+    @staticmethod
+    def _pixels_restored(
+        image: na.AbstractScalar,
+        axis_uniform: tuple[str, ...],
+    ) -> na.AbstractScalar:
+        """
+        An image with a single element along each of the axes which
+        :meth:`_pixels_uniform` took from it, after its other axes,
+        unless it varies along one of them after all,
+        as it does if `direction` does.
 
-        shape_pixel = {
-            self.axis_pixel.x: self.num_pixel.x,
-            self.axis_pixel.y: self.num_pixel.y,
-        }
-        shape_uniform = {axis: shape_pixel[axis] for axis in axis_uniform}
-        return na.broadcast_to(image, shape | shape_uniform)
+        Parameters
+        ----------
+        image
+            The values of an image in each pixel.
+        axis_uniform
+            The names of the axes given by :meth:`_pixels_uniform`.
+        """
+        shape = na.shape(image)
+        axis_missing = tuple(axis for axis in axis_uniform if axis not in shape)
+        if axis_missing:
+            image = na.as_named_array(image).add_axes(axis_missing)
+            image = image.transpose(tuple(shape) + axis_missing)
+        return image
 
     def _check_axis_kernel(
         self,
@@ -610,10 +617,14 @@ class AbstractImagingSensor(
             bin *edges*, not the centers.
             An image which does not vary along an axis of the pixel grid,
             such as a flat field, may be given without that axis,
-            or with a single element along it.
-            If charge diffuses between the pixels, it is the same in each of
-            the :attr:`num_pixel` pixels of the sensor along that axis,
-            and :attr:`num_pixel` must be set.
+            or with a single element along it,
+            unless the sensor has a single pixel along that axis.
+            It is then the same in every pixel along that axis, without end,
+            so no charge is lost past an edge of the sensor along it,
+            and the result has the shape of the image.
+            Noise cannot be added to such an image if charge diffuses between
+            the pixels, since the noise of each pixel is drawn together with
+            that of the pixels around it.
         direction
             The cosine of the refracted angle inside the light-sensitive region
             in each pixel, as produced by :meth:`collect`.
@@ -651,7 +662,7 @@ class AbstractImagingSensor(
         if timedelta is None:
             timedelta = self.timedelta_exposure
 
-        photons = self._pixels_broadcast(image.outputs) * timedelta
+        photons, axis_uniform = self._pixels_uniform(image.outputs * timedelta)
         wavelength = image.inputs.wavelength.cell_centers(axis_wavelength)
 
         def signal(noise: bool) -> na.AbstractScalar:
@@ -681,15 +692,15 @@ class AbstractImagingSensor(
             # a real sensor reads out all wavelengths at once
             result = self._integrate(result, axis_wavelength, noise)
 
+        outputs = self._pixels_restored(result.outputs, axis_uniform)
+
         if uncertainty:
-            result = result.replace(
-                outputs=na.NormalUncertainScalarArray(
-                    nominal=result.outputs,
-                    width=width.outputs,
-                ),
+            outputs = na.NormalUncertainScalarArray(
+                nominal=outputs,
+                width=self._pixels_restored(width.outputs, axis_uniform),
             )
 
-        return result
+        return result.replace(outputs=outputs)
 
     def expose_transposed(
         self,
@@ -731,10 +742,11 @@ class AbstractImagingSensor(
             even for a single readout.
             An image which does not vary along an axis of the pixel grid,
             such as a flat field, may be given without that axis,
-            or with a single element along it.
-            If charge diffuses between the pixels, it is the same in each of
-            the :attr:`num_pixel` pixels of the sensor along that axis,
-            and :attr:`num_pixel` must be set.
+            or with a single element along it,
+            unless the sensor has a single pixel along that axis.
+            It is then the same in every pixel along that axis, without end,
+            so no charge is lost past an edge of the sensor along it,
+            and the result has the shape of the image.
         direction
             The cosine of the refracted angle inside the light-sensitive region,
             matching the value passed to :meth:`expose`.
@@ -753,9 +765,10 @@ class AbstractImagingSensor(
             timedelta = self.timedelta_exposure
 
         wavelength = image.inputs.wavelength.cell_centers(axis_wavelength)
+        electrons, axis_uniform = self._pixels_uniform(image.outputs)
 
         result = self.material.signal_transposed(
-            electrons=self._pixels_broadcast(image.outputs),
+            electrons=electrons,
             wavelength=wavelength,
             direction=direction,
             width_pixel=self.width_pixel,
@@ -768,6 +781,7 @@ class AbstractImagingSensor(
             result,
             na.broadcast_shapes(na.shape(result), na.shape(wavelength)),
         )
+        result = self._pixels_restored(result, axis_uniform)
 
         # the transpose of multiplying the flux by the exposure time
         return dataclasses.replace(image, outputs=result * timedelta)
@@ -812,10 +826,11 @@ class AbstractImagingSensor(
             even if `integrate` is :obj:`True`.
             An image which does not vary along an axis of the pixel grid,
             such as a flat field, may be given without that axis,
-            or with a single element along it.
-            If charge diffuses between the pixels, it is the same in each of
-            the :attr:`num_pixel` pixels of the sensor along that axis,
-            and :attr:`num_pixel` must be set.
+            or with a single element along it,
+            unless the sensor has a single pixel along that axis.
+            It is then the same in every pixel along that axis, without end,
+            so no charge is lost past an edge of the sensor along it,
+            and the result has the shape of the image.
         direction
             The cosine of the refracted angle inside the light-sensitive region,
             matching the value passed to :meth:`expose`.
@@ -840,7 +855,7 @@ class AbstractImagingSensor(
         if timedelta is None:
             timedelta = self.timedelta_exposure
 
-        electrons = self._pixels_broadcast(image.outputs)
+        electrons, axis_uniform = self._pixels_uniform(image.outputs)
 
         if integrate:
             # spread the integrated readout uniformly across the wavelength bins
@@ -863,6 +878,7 @@ class AbstractImagingSensor(
             photons,
             na.broadcast_shapes(na.shape(photons), na.shape(wavelength)),
         )
+        photons = self._pixels_restored(photons, axis_uniform)
 
         return dataclasses.replace(image, outputs=photons / timedelta)
 

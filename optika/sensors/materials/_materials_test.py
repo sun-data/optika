@@ -1,5 +1,6 @@
 from typing import Callable
 import dataclasses
+import functools
 import pytest
 import scipy.optimize
 import numpy as np
@@ -507,18 +508,23 @@ def test_diffusion_requires_pixels() -> None:
                 method=method,
             )
 
-    # the expected signal spreads the charge over the pixel grid,
-    # so the photons must vary along both of its axes
+    # the Monte Carlo draws the electrons of each pixel together with those
+    # of the pixels around it, so the photons must vary along both axes of
+    # the pixel grid, while the expected signal takes photons which lack one
+    # to be the same in every pixel along it
+    kwargs_row = dict(
+        photons_expected=photons_expected[dict(detector_y=0)],
+        wavelength=wavelength,
+        thickness_substrate=thickness_substrate,
+        width_pixel=27 * u.um,
+        axis_xy=("detector_x", "detector_y"),
+    )
     with pytest.raises(ValueError, match="both axes"):
-        optika.sensors.signal(
-            photons_expected=photons_expected[dict(detector_y=0)],
-            wavelength=wavelength,
-            thickness_substrate=thickness_substrate,
-            diffusion=diffusion,
-            width_pixel=27 * u.um,
-            axis_xy=("detector_x", "detector_y"),
-            method="expected",
-        )
+        optika.sensors.signal(diffusion=diffusion, method="monte-carlo", **kwargs_row)
+    for kwargs in (dict(diffusion=diffusion, method="expected"), dict()):
+        result = optika.sensors.signal(**kwargs_row, **kwargs)
+        assert result.shape == dict(detector_x=4)
+        assert result.unit.is_equivalent(u.electron)
     with pytest.raises(ValueError, match="width_pixel"):
         optika.sensors.electrons_measured(
             photons_expected.astype(int),
@@ -1287,6 +1293,113 @@ def test_signal_expected_no_wavelengths(varies: bool) -> None:
 
     kernel = material.kernel(wavelength, "kx", "ky", direction, width_pixel)
     assert kernel.outputs.shape["wavelength"] == 0
+
+
+@pytest.mark.parametrize(
+    argnames="axis_uniform,varies",
+    argvalues=[
+        (("pixel_x",), False),
+        (("pixel_x",), True),
+        (("pixel_y",), False),
+        (("pixel_y",), True),
+        (("pixel_x", "pixel_y"), False),
+    ],
+)
+def test_signal_expected_uniform(axis_uniform: tuple[str, ...], varies: bool) -> None:
+    """
+    Photons which lack an axis of the pixel grid are the same in every pixel
+    along it, without end:
+    the expected signal, its transpose and its backprojection lack the axis
+    too, and are those of the pixels in the middle of a grid which is wide
+    enough along it that no charge reaches them from past its edges,
+    with the edges along the other axis where they were,
+    whether or not the direction varies along that other axis.
+    """
+    material = _material_diffusing()
+    shape = dict(pixel_x=12, pixel_y=14)
+    kwargs = dict(width_pixel=16 * u.um, axis_xy=tuple(shape))
+    wavelength = na.linspace(200, 400, axis="wavelength", num=3) * u.AA
+    shape_varying = {a: num for a, num in shape.items() if a not in axis_uniform}
+    index_middle = {axis: shape[axis] // 2 for axis in axis_uniform}
+
+    values = na.random.uniform(1, 100, shape_random=shape_varying)
+    direction = 1
+    if varies:
+        ((axis, num),) = shape_varying.items()
+        direction = na.ScalarArray(np.cos(np.deg2rad(np.linspace(0, 30, num))), axis)
+
+    cases = [
+        (functools.partial(material.signal, noise=False), u.photon),
+        (material.signal_transposed, u.electron),
+        (material.backproject, u.electron),
+    ]
+    for method, unit in cases:
+        result = method(values * unit, wavelength, direction, **kwargs)
+        everywhere = na.broadcast_to(values * unit, shape)
+        expected = method(everywhere, wavelength, direction, **kwargs)[index_middle]
+        assert result.shape == dict(wavelength=3) | shape_varying
+        assert np.allclose(result, expected, rtol=1e-10)
+
+    # a single pixel whose charge re-enters it from every side is the same
+    if not shape_varying:
+        pixel = na.broadcast_to(values * u.photon, {axis: 1 for axis in shape})
+        wrapped = material.signal(pixel, wavelength, noise=False, wrap=True, **kwargs)
+        result = material.signal(values * u.photon, wavelength, noise=False, **kwargs)
+        wrapped = wrapped[{axis: 0 for axis in shape}]
+        assert np.allclose(result, wrapped, rtol=1e-10)
+
+
+def test_signal_expected_uniform_direction() -> None:
+    """
+    Photons which lack the axes of the pixel grid, with a direction which
+    varies along them, are those photons in every pixel of the direction:
+    the expected signal, its transpose and its backprojection have the edges
+    of the grid of the direction.
+    """
+    material = _material_diffusing()
+    shape = dict(pixel_x=12, pixel_y=14)
+    kwargs = dict(width_pixel=16 * u.um, axis_xy=tuple(shape))
+    wavelength = 304 * u.AA
+    direction = _direction_ramp(shape)
+
+    cases = [
+        (functools.partial(material.signal, noise=False), 100 * u.photon),
+        (material.signal_transposed, 100 * u.electron),
+        (material.backproject, 100 * u.electron),
+    ]
+    for method, value in cases:
+        result = method(value, wavelength, direction, **kwargs)
+        everywhere = na.broadcast_to(value, shape)
+        expected = method(everywhere, wavelength, direction, **kwargs)
+        assert result.shape == shape
+        assert np.all(result == expected)
+        # the corner has lost charge which the middle has not
+        corner = result[dict(pixel_x=0, pixel_y=0)]
+        middle = result[dict(pixel_x=6, pixel_y=7)]
+        assert corner < 0.9 * middle
+
+
+def test_signal_noise_uniform() -> None:
+    """
+    The noise of each pixel is drawn together with that of the pixels around
+    it if charge diffuses between pixels,
+    so photons which lack an axis of the pixel grid are then refused,
+    and otherwise each is drawn on its own, with no grid.
+    """
+    material = _material_diffusing()
+    kwargs = dict(width_pixel=16 * u.um, axis_xy=("pixel_x", "pixel_y"))
+    wavelength = 304 * u.AA
+    photons = na.broadcast_to(1000 * u.photon, dict(pixel_y=400))
+
+    with pytest.raises(ValueError, match="both axes"):
+        material.signal(photons, wavelength, **kwargs)
+
+    material = material.replace(diffusion=None)
+    result = material.signal(photons, wavelength, **kwargs)
+    expected = material.signal(photons, wavelength, noise=False, **kwargs)
+    assert result.shape == photons.shape
+    assert result.unit.is_equivalent(u.electron)
+    assert np.abs(result.mean() - expected.mean()) < 0.01 * expected.mean()
 
 
 def test_signal_expected_no_absorption(monkeypatch: pytest.MonkeyPatch) -> None:
