@@ -1,4 +1,6 @@
+from typing import Callable
 import dataclasses
+import functools
 import pytest
 import scipy.optimize
 import numpy as np
@@ -473,29 +475,56 @@ def test_diffusion_requires_pixels() -> None:
             thickness_substrate=thickness_substrate,
             diffusion=diffusion,
         )
+    with pytest.raises(ValueError, match="width_pixel"):
+        optika.sensors.kernel_signal(
+            wavelength=wavelength,
+            axis_x="kernel_x",
+            axis_y="kernel_y",
+            thickness_substrate=thickness_substrate,
+            diffusion=diffusion,
+        )
 
     photons_expected = na.broadcast_to(
         100 * u.photon,
         shape=dict(detector_x=4, detector_y=4),
     )
-    with pytest.raises(ValueError, match="axis_xy"):
-        optika.sensors.signal(
-            photons_expected=photons_expected,
-            wavelength=wavelength,
-            thickness_substrate=thickness_substrate,
-            diffusion=diffusion,
-            width_pixel=27 * u.um,
-        )
     for method in ["expected", "monte-carlo"]:
+        with pytest.raises(ValueError, match="axis_xy"):
+            optika.sensors.signal(
+                photons_expected=photons_expected,
+                wavelength=wavelength,
+                thickness_substrate=thickness_substrate,
+                diffusion=diffusion,
+                width_pixel=27 * u.um,
+                method=method,
+            )
         with pytest.raises(ValueError, match="width_pixel"):
             optika.sensors.signal(
                 photons_expected=photons_expected,
                 wavelength=wavelength,
                 thickness_substrate=thickness_substrate,
                 diffusion=diffusion,
-                method=method,
                 axis_xy=("detector_x", "detector_y"),
+                method=method,
             )
+
+    # the Monte Carlo draws the electrons of each pixel together with those
+    # of the pixels around it, so the photons must vary along both axes of
+    # the pixel grid, while the expected signal takes photons which lack one
+    # to be the same in every pixel along it
+    kwargs_row = dict(
+        photons_expected=photons_expected[dict(detector_y=0)],
+        wavelength=wavelength,
+        thickness_substrate=thickness_substrate,
+        width_pixel=27 * u.um,
+        axis_xy=("detector_x", "detector_y"),
+    )
+    with pytest.raises(ValueError, match="both axes"):
+        optika.sensors.signal(diffusion=diffusion, method="monte-carlo", **kwargs_row)
+    for kwargs in (dict(diffusion=diffusion, method="expected"), dict()):
+        result = optika.sensors.signal(**kwargs_row, **kwargs)
+        assert result.shape == dict(detector_x=4)
+        assert result.unit.is_equivalent(u.electron)
     with pytest.raises(ValueError, match="width_pixel"):
         optika.sensors.electrons_measured(
             photons_expected.astype(int),
@@ -566,6 +595,13 @@ def test_diffusion_requires_substrate() -> None:
     )
     with pytest.raises(ValueError, match="thickness_substrate"):
         optika.sensors.vmr_signal(wavelength, **kwargs)
+    with pytest.raises(ValueError, match="thickness_substrate"):
+        optika.sensors.kernel_signal(
+            wavelength,
+            axis_x="kernel_x",
+            axis_y="kernel_y",
+            **kwargs,
+        )
     for method in ["expected", "monte-carlo"]:
         with pytest.raises(ValueError, match="thickness_substrate"):
             optika.sensors.signal(
@@ -609,6 +645,13 @@ def test_diffusion_is_a_model(
     )
     with pytest.raises(TypeError, match="AbstractDiffusionModel"):
         optika.sensors.vmr_signal(wavelength, **kwargs)
+    with pytest.raises(TypeError, match="AbstractDiffusionModel"):
+        optika.sensors.kernel_signal(
+            wavelength,
+            axis_x="kernel_x",
+            axis_y="kernel_y",
+            **kwargs,
+        )
     for method in ["expected", "monte-carlo"]:
         with pytest.raises(TypeError, match="AbstractDiffusionModel"):
             optika.sensors.signal(
@@ -636,6 +679,8 @@ def test_keyword_only() -> None:
     photons = 100 * u.photon
     with pytest.raises(TypeError, match="positional"):
         optika.sensors.vmr_signal(wavelength, 1)
+    with pytest.raises(TypeError, match="positional"):
+        optika.sensors.kernel_signal(wavelength, "kernel_x", "kernel_y")
     with pytest.raises(TypeError, match="positional"):
         optika.sensors.signal(photons, wavelength, 1)
     with pytest.raises(TypeError, match="positional"):
@@ -687,6 +732,899 @@ def test_vmr_signal_quadrature(
         quadrature._num_gauss_legendre = num
 
     assert np.all(np.abs(result / expected - 1) < 1e-5)
+
+
+@pytest.mark.parametrize(
+    argnames="diffusion",
+    argvalues=[
+        None,
+        optika.sensors.diffusion.JanesickDiffusionModel(
+            thickness_depletion=7.85 * u.um,
+        ),
+        optika.sensors.diffusion.SlabDiffusionModel(
+            thickness_depletion=7.55 * u.um,
+            width_depletion=1.5 * u.um,
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    argnames="width_pixel",
+    argvalues=[
+        16 * u.um,
+        na.Cartesian2dVectorArray(0, 13) * u.um,
+    ],
+)
+def test_kernel_signal(
+    diffusion: None | optika.sensors.diffusion.AbstractDiffusionModel,
+    width_pixel: u.Quantity | na.AbstractCartesian2dVectorArray,
+) -> None:
+    """
+    The kernel sums to the expected number of electrons per absorbed photon,
+    and with a back surface which loses no charge it is the kernel of the
+    model of diffusion times the quantum yield.
+
+    Without diffusion the sum is the charge collection efficiency of a
+    substrate of infinite thickness, and with it, the efficiency for the
+    photons absorbed in the substrate, which differ for the X-rays the
+    substrate absorbs weakly.
+    """
+    axis = ("kernel_x", "kernel_y")
+    wavelength = na.geomspace(10, 3000, axis="wavelength", num=11) * u.AA
+    thickness_implant = 0.2 * u.um
+    thickness_substrate = 14 * u.um
+    cce_backsurface = 0.2
+    kwargs = dict(
+        thickness_implant=thickness_implant,
+        thickness_substrate=thickness_substrate,
+        diffusion=diffusion,
+        width_pixel=width_pixel,
+    )
+
+    result = optika.sensors.kernel_signal(
+        wavelength=wavelength,
+        axis_x=axis[0],
+        axis_y=axis[1],
+        cce_backsurface=cce_backsurface,
+        **kwargs,
+    )
+    assert isinstance(result, na.FunctionArray)
+    assert result.outputs.unit.is_equivalent(u.electron / u.photon)
+    assert np.all(result.outputs >= 0 * u.electron / u.photon)
+
+    absorption = optika.chemicals.Chemical("Si").absorption(wavelength)
+    iqy = optika.sensors.quantum_yield_ideal(wavelength)
+
+    # the fraction of the electrons lost in the implant, per photon absorbed
+    # in a substrate of infinite thickness
+    aW = (absorption * thickness_implant).to(u.dimensionless_unscaled).value
+    lost = (1 - cce_backsurface) * (aW + np.expm1(-aW)) / aW
+    cce = 1 - lost
+    cce_substrate = 1 - lost / -np.expm1(-absorption * thickness_substrate)
+
+    if diffusion is None:
+        assert np.allclose(result.outputs.sum(axis), iqy * cce, rtol=1e-12)
+        assert na.shape(result.outputs) == dict(wavelength=11, kernel_x=1, kernel_y=1)
+        result = optika.sensors.kernel_signal(
+            wavelength=wavelength,
+            axis_x=axis[0],
+            axis_y=axis[1],
+            thickness_implant=thickness_implant,
+            cce_backsurface=cce_backsurface,
+            num=3,
+        )
+        assert np.allclose(result.outputs.sum(axis), iqy * cce, rtol=1e-12)
+        assert result.outputs[dict(kernel_x=0)].sum() == 0
+        return
+
+    assert np.allclose(result.outputs.sum(axis), iqy * cce_substrate, rtol=1e-5)
+    assert not np.allclose(result.outputs.sum(axis), iqy * cce, rtol=1e-5)
+
+    result = optika.sensors.kernel_signal(
+        wavelength=wavelength,
+        axis_x=axis[0],
+        axis_y=axis[1],
+        cce_backsurface=1,
+        **kwargs,
+    )
+    kernel = diffusion.kernel_average(
+        absorption=absorption,
+        thickness_substrate=14 * u.um,
+        width_pixel=width_pixel,
+        axis_x=axis[0],
+        axis_y=axis[1],
+    )
+    expected = iqy * kernel.outputs
+    assert np.allclose(result.outputs, expected, atol=1e-6 * expected.max().ndarray)
+
+
+@pytest.mark.parametrize(
+    argnames="diffusion",
+    argvalues=[
+        optika.sensors.diffusion.JanesickDiffusionModel(
+            thickness_depletion=7.85 * u.um,
+        ),
+        optika.sensors.diffusion.SlabDiffusionModel(
+            thickness_depletion=7.55 * u.um,
+        ),
+    ],
+)
+def test_kernel_signal_monte_carlo(
+    diffusion: optika.sensors.diffusion.AbstractDiffusionModel,
+) -> None:
+    """
+    The kernel is the mean of the electrons the Monte Carlo simulation
+    measures around each absorbed photon,
+    including the charge lost to recombination near the back surface,
+    for photons absorbed within the implant layer.
+    """
+    num = 9
+    num_photon = 100000
+    axis_xy = ("pixel_x", "pixel_y")
+    kwargs = dict(
+        wavelength=304 * u.AA,
+        thickness_implant=0.2 * u.um,
+        thickness_substrate=14 * u.um,
+        diffusion=diffusion,
+        width_pixel=13 * u.um,
+        cce_backsurface=0.2,
+    )
+
+    photons = np.zeros((num, num))
+    photons[num // 2, num // 2] = num_photon
+    photons = na.ScalarArray(photons << u.photon, axes=axis_xy).astype(int)
+
+    electrons = optika.sensors.electrons_measured(
+        photons_absorbed=photons,
+        axis_xy=axis_xy,
+        **kwargs,
+    )
+    result = electrons / (num_photon * u.photon)
+
+    kernel = optika.sensors.kernel_signal(
+        axis_x=axis_xy[0],
+        axis_y=axis_xy[1],
+        num=num,
+        **kwargs,
+    )
+
+    gain = kernel.outputs.sum(axis_xy)
+    assert np.allclose(result, kernel.outputs, atol=0.004 * gain.ndarray)
+
+
+@pytest.mark.parametrize(
+    argnames="wrap",
+    argvalues=[False, True],
+)
+def test_signal_expected_diffusion(
+    wrap: bool,
+) -> None:
+    """
+    Without noise, the electrons of the photons absorbed in each pixel are
+    spread over the pixels around it with the kernel,
+    and the charge which leaves the grid is lost unless it wraps around.
+    """
+    axis_xy = ("pixel_x", "pixel_y")
+    num_x, num_y = 7, 6
+    i_x, i_y = 1, 3
+    num_photon = 1000
+
+    kwargs = dict(
+        wavelength=304 * u.AA,
+        thickness_substrate=14 * u.um,
+        diffusion=optika.sensors.diffusion.SlabDiffusionModel(
+            thickness_depletion=7.55 * u.um,
+        ),
+        width_pixel=8 * u.um,
+    )
+
+    photons = np.zeros((num_x, num_y))
+    photons[i_x, i_y] = num_photon
+    photons = na.ScalarArray(photons << u.photon, axes=axis_xy)
+
+    result = optika.sensors.signal(
+        photons_expected=photons,
+        absorbance=1,
+        method="expected",
+        axis_xy=axis_xy,
+        wrap=wrap,
+        **kwargs,
+    )
+
+    kernel = optika.sensors.kernel_signal(
+        axis_x="kernel_x",
+        axis_y="kernel_y",
+        **kwargs,
+    )
+    kernel = kernel.outputs.ndarray_aligned(("kernel_x", "kernel_y"))
+    half_x, half_y = kernel.shape[0] // 2, kernel.shape[1] // 2
+
+    expected = np.zeros((num_x, num_y)) * u.electron
+    for k_x in range(kernel.shape[0]):
+        for k_y in range(kernel.shape[1]):
+            j_x = i_x + k_x - half_x
+            j_y = i_y + k_y - half_y
+            if wrap:
+                j_x, j_y = j_x % num_x, j_y % num_y
+            elif not (0 <= j_x < num_x and 0 <= j_y < num_y):
+                continue
+            expected[j_x, j_y] += num_photon * u.photon * kernel[k_x, k_y]
+
+    assert np.allclose(result.ndarray_aligned(axis_xy), expected)
+    if wrap:
+        total = num_photon * u.photon * kernel.sum()
+        assert np.isclose(result.sum(axis_xy).ndarray, total)
+
+
+@pytest.mark.parametrize(
+    argnames="direction",
+    argvalues=[
+        1,
+        np.cos(na.linspace(0, 30, axis="pixel_x", num=6) * u.deg),
+    ],
+)
+def test_signal_expected_uncertain(
+    direction: float | na.AbstractScalar,
+) -> None:
+    """
+    The expected signal of a model holding uncertain values is that of its
+    nominal values, and each sample of its distribution is that of the
+    model with that sample.
+    Where the kernel is interpolated over the pixel grid,
+    the nominal values and the samples share their nodes,
+    so they agree to within the tolerance of the interpolation instead.
+    """
+    axis_xy = ("pixel_x", "pixel_y")
+    photons = na.random.uniform(0, 100, shape_random=dict(pixel_x=6, pixel_y=5))
+    photons = photons * u.photon
+    thickness_depletion = na.UncertainScalarArray(
+        nominal=7.55 * u.um,
+        distribution=na.ScalarArray([6, 9] * u.um, axes="_distribution"),
+    )
+    diffusion = optika.sensors.diffusion.SlabDiffusionModel(
+        thickness_depletion=thickness_depletion,
+    )
+
+    def signal(
+        diffusion: optika.sensors.diffusion.AbstractDiffusionModel,
+    ) -> na.AbstractScalar:
+        """The expected signal of the photons with a model of diffusion."""
+        return optika.sensors.signal(
+            photons_expected=photons,
+            wavelength=304 * u.AA,
+            direction=direction,
+            absorbance=1,
+            thickness_substrate=14 * u.um,
+            diffusion=diffusion,
+            width_pixel=8 * u.um,
+            method="expected",
+            axis_xy=axis_xy,
+        )
+
+    result = signal(diffusion)
+    assert isinstance(result, na.UncertainScalarArray)
+    nominal = signal(diffusion.replace(thickness_depletion=7.55 * u.um))
+    if na.shape(direction):
+        tolerance = dict(atol=1e-6 * nominal.max().ndarray)
+    else:
+        tolerance = dict(rtol=1e-12)
+    assert np.allclose(result.nominal, nominal, **tolerance)
+    for index, value in enumerate([6, 9] * u.um):
+        sample = signal(diffusion.replace(thickness_depletion=value))
+        distribution = result.distribution[dict(_distribution=index)]
+        assert np.allclose(distribution, sample, **tolerance)
+
+
+@pytest.mark.parametrize(
+    argnames="wavelength,angle_max",
+    argvalues=[
+        (304 * u.AA, 30 * u.deg),
+        (304 * u.AA, 70 * u.deg),
+        (na.linspace(300, 310, axis="pixel_y", num=4) * u.AA, 30 * u.deg),
+    ],
+)
+def test_signal_expected_direction(
+    wavelength: u.Quantity | na.AbstractScalar,
+    angle_max: u.Quantity,
+) -> None:
+    """
+    A direction which varies over the pixel grid gives the photons absorbed
+    in each pixel the kernel of their own absorption coefficient,
+    interpolated to one part in a million of the largest signal,
+    including past the critical angle of silicon at 304 angstroms,
+    where the absorption length shrinks sixteen-fold,
+    and with a wavelength which varies along the other axis of the grid.
+    """
+    axis_xy = ("pixel_x", "pixel_y")
+    shape = dict(pixel_x=5, pixel_y=4)
+    angle = na.linspace(0 * u.deg, angle_max, axis="pixel_x", num=5)
+    angle = angle + na.linspace(0, 5, axis="pixel_y", num=4) * u.deg
+    direction = np.cos(angle)
+    photons = na.random.uniform(0, 100, shape_random=shape) * u.photon
+    wavelength = na.as_named_array(wavelength)
+
+    kwargs = dict(
+        thickness_substrate=14 * u.um,
+        diffusion=optika.sensors.diffusion.SlabDiffusionModel(
+            thickness_depletion=7.55 * u.um,
+        ),
+        width_pixel=8 * u.um,
+    )
+
+    result = optika.sensors.signal(
+        photons_expected=photons,
+        wavelength=wavelength,
+        direction=direction,
+        absorbance=1,
+        method="expected",
+        axis_xy=axis_xy,
+        **kwargs,
+    )
+
+    # the electrons of each pixel spread with the kernel of its own direction
+    # and wavelength
+    expected = 0 * u.electron
+    for i_x in range(shape["pixel_x"]):
+        for i_y in range(shape["pixel_y"]):
+            index = dict(pixel_x=i_x, pixel_y=i_y)
+            source = np.zeros(tuple(shape.values())) * u.photon
+            source[i_x, i_y] = photons[index].ndarray
+            expected = expected + optika.sensors.signal(
+                photons_expected=na.ScalarArray(source, axes=axis_xy),
+                wavelength=wavelength[index],
+                direction=direction[index],
+                absorbance=1,
+                method="expected",
+                axis_xy=axis_xy,
+                **kwargs,
+            )
+
+    assert np.allclose(result, expected, atol=1e-6 * expected.max().ndarray)
+
+
+@pytest.mark.parametrize(
+    argnames="name",
+    argvalues=[
+        "thickness_implant",
+        "thickness_substrate",
+        "diffusion",
+        "width_pixel",
+        "cce_backsurface",
+    ],
+)
+def test_signal_expected_sensor_varies(name: str) -> None:
+    """
+    The expected signal with diffusion needs a sensor which is the same in
+    every pixel, since only the absorption coefficient of the photons is
+    interpolated across the pixel grid.
+    """
+    ramp = na.linspace(1, 1.1, axis="pixel_x", num=5)
+    kwargs = dict(
+        thickness_implant=1000 * u.AA,
+        thickness_substrate=14 * u.um,
+        diffusion=optika.sensors.diffusion.SlabDiffusionModel(
+            thickness_depletion=7 * u.um,
+        ),
+        width_pixel=8 * u.um,
+        cce_backsurface=0.2,
+    )
+    if name == "diffusion":
+        kwargs[name] = optika.sensors.diffusion.SlabDiffusionModel(
+            thickness_depletion=7 * u.um * ramp,
+        )
+    else:
+        kwargs[name] = kwargs[name] * ramp
+
+    with pytest.raises(ValueError, match=f"`{name}` must not vary"):
+        optika.sensors.signal(
+            photons_expected=na.random.uniform(
+                low=0,
+                high=100,
+                shape_random=dict(pixel_x=5, pixel_y=4),
+            )
+            * u.photon,
+            wavelength=304 * u.AA,
+            absorbance=1,
+            method="expected",
+            axis_xy=("pixel_x", "pixel_y"),
+            **kwargs,
+        )
+
+
+def _material_diffusing() -> (
+    optika.sensors.materials.AbstractBackIlluminatedSiliconSensorMaterial
+):
+    """A material in which charge diffuses between pixels of 16 microns."""
+    return optika.sensors.materials.e2v_ccd97()
+
+
+def _direction_ramp(shape: dict[str, int]) -> na.ScalarArray:
+    """
+    The cosine of an angle which grows from 0 to 30 degrees along the first
+    axis of a pixel grid, in every pixel of the grid.
+
+    Parameters
+    ----------
+    shape
+        The shape of the pixel grid.
+    """
+    num_x, num_y = shape.values()
+    cosine = np.cos(np.deg2rad(np.linspace(0, 30, num_x)))
+    return na.ScalarArray(
+        ndarray=cosine[:, np.newaxis] * np.ones((num_x, num_y)),
+        axes=tuple(shape),
+    )
+
+
+def test_signal_expected_nan() -> None:
+    """
+    A pixel whose direction is not a number spreads electrons which are not
+    a number over the pixels its kernel reaches,
+    and collects such a number in the transpose,
+    while every other pixel is what it is without that pixel's photons;
+    and a wavelength which is not a number takes only its own electrons
+    with it.
+    """
+    material = _material_diffusing()
+    shape = dict(pixel_x=12, pixel_y=14)
+    kwargs = dict(width_pixel=16 * u.um, axis_xy=tuple(shape))
+    wavelength = 304 * u.AA
+    rng = np.random.default_rng(0)
+    values = na.ScalarArray(rng.uniform(1, 100, tuple(shape.values())), tuple(shape))
+    direction = _direction_ramp(shape)
+
+    # a pixel in the middle of the grid, and of the range of the directions
+    jx, jy = 5, 6
+    direction_nan = direction.copy()
+    direction_nan.ndarray[jx, jy] = np.nan
+    values_without = values.copy()
+    values_without.ndarray[jx, jy] = 0
+
+    kernel = material.kernel(wavelength, "kx", "ky", width_pixel=16 * u.um)
+    half = kernel.outputs.shape["kx"] // 2
+    reached = np.zeros(tuple(shape.values()), dtype=bool)
+    reached[jx - half : jx + half + 1, jy - half : jy + half + 1] = True
+    assert not np.all(reached)
+
+    photons = values * u.photon
+    result = material.signal(photons, wavelength, direction_nan, noise=False, **kwargs)
+    expected = material.signal(photons, wavelength, direction, noise=False, **kwargs)
+    without = material.signal(
+        photons=values_without * u.photon,
+        wavelength=wavelength,
+        direction=direction,
+        noise=False,
+        **kwargs,
+    )
+    assert np.array_equal(np.isnan(result.ndarray), reached)
+    assert np.allclose(result.ndarray[~reached], expected.ndarray[~reached])
+    assert np.allclose(without.ndarray[~reached], expected.ndarray[~reached])
+
+    electrons = values * u.electron
+    result = material.signal_transposed(electrons, wavelength, direction_nan, **kwargs)
+    expected = material.signal_transposed(electrons, wavelength, direction, **kwargs)
+    only = np.zeros_like(reached)
+    only[jx, jy] = True
+    assert np.array_equal(np.isnan(result.ndarray), only)
+    assert np.allclose(result.ndarray[~only], expected.ndarray[~only])
+
+    wavelengths = na.ScalarArray([304, np.nan, 630] * u.AA, axes="wavelength")
+    finite = dict(wavelength=slice(None, None, 2))
+    result = material.signal(photons, wavelengths, direction, noise=False, **kwargs)
+    expected = material.signal(
+        photons=photons,
+        wavelength=wavelengths[finite],
+        direction=direction,
+        noise=False,
+        **kwargs,
+    )
+    assert np.all(np.isnan(result[dict(wavelength=1)].ndarray))
+    assert np.allclose(result[finite], expected)
+
+    # a grid without a direction which is a number has no kernel at all
+    result = material.signal(
+        photons=photons,
+        wavelength=wavelength,
+        direction=np.nan * direction,
+        noise=False,
+        **kwargs,
+    )
+    assert np.all(np.isnan(result.ndarray))
+
+
+def test_signal_expected_nan_sample() -> None:
+    """
+    A direction which is not a number in one sample of an uncertain direction
+    leaves the nominal electrons and the other samples as they are.
+    """
+    material = _material_diffusing()
+    shape = dict(pixel_x=12, pixel_y=14)
+    kwargs = dict(width_pixel=16 * u.um, axis_xy=tuple(shape), noise=False)
+    wavelength = 304 * u.AA
+    photons = na.random.uniform(1, 100, shape_random=shape) * u.photon
+    nominal = _direction_ramp(shape)
+    axis = na.UncertainScalarArray.axis_distribution
+
+    samples = np.repeat(nominal.ndarray[..., np.newaxis], 3, axis=-1)
+    samples[5, 6, 1] = np.nan
+    direction = na.UncertainScalarArray(
+        nominal=nominal,
+        distribution=na.ScalarArray(samples, axes=tuple(shape) + (axis,)),
+    )
+
+    result = material.signal(photons, wavelength, direction, **kwargs)
+    expected = material.signal(photons, wavelength, nominal, **kwargs)
+
+    assert np.allclose(result.nominal, expected)
+    for i in (0, 2):
+        assert np.allclose(result.distribution[{axis: i}], expected)
+    sample = result.distribution[{axis: 1}].ndarray
+    assert np.any(np.isnan(sample))
+    assert np.allclose(sample[~np.isnan(sample)], expected.ndarray[~np.isnan(sample)])
+
+
+@pytest.mark.parametrize("varies", [False, True])
+def test_signal_expected_no_wavelengths(varies: bool) -> None:
+    """
+    Without a wavelength, as in an exposure without a wavelength bin,
+    the expected signal, its transpose, its backprojection and its
+    uncertainty are empty, whether or not the direction varies over the
+    pixel grid.
+    """
+    material = _material_diffusing()
+    shape = dict(pixel_x=12, pixel_y=14)
+    width_pixel = 16 * u.um
+    kwargs = dict(width_pixel=width_pixel, axis_xy=tuple(shape))
+    wavelength = na.ScalarArray(np.zeros(0) * u.AA, axes="wavelength")
+    direction = _direction_ramp(shape) if varies else 1
+    values = na.random.uniform(1, 100, shape_random=shape)
+    photons = values * u.photon
+    electrons = values * u.electron
+
+    results = [
+        material.signal(photons, wavelength, direction, noise=False, **kwargs),
+        material.signal_transposed(electrons, wavelength, direction, **kwargs),
+        material.backproject(electrons, wavelength, direction, **kwargs),
+        material.uncertainty(electrons, wavelength, direction, width_pixel),
+    ]
+    units = [u.electron, u.electron**2 / u.photon, u.photon, u.electron]
+    for result, unit in zip(results, units):
+        assert result.shape == dict(wavelength=0) | shape
+        assert result.unit.is_equivalent(unit)
+
+    kernel = material.kernel(wavelength, "kx", "ky", direction, width_pixel)
+    assert kernel.outputs.shape["wavelength"] == 0
+
+
+@pytest.mark.parametrize(
+    argnames="axis_uniform,varies",
+    argvalues=[
+        (("pixel_x",), False),
+        (("pixel_x",), True),
+        (("pixel_y",), False),
+        (("pixel_y",), True),
+        (("pixel_x", "pixel_y"), False),
+    ],
+)
+def test_signal_expected_uniform(axis_uniform: tuple[str, ...], varies: bool) -> None:
+    """
+    Photons which lack an axis of the pixel grid are the same in every pixel
+    along it, without end:
+    the expected signal, its transpose and its backprojection lack the axis
+    too, and are those of the pixels in the middle of a grid which is wide
+    enough along it that no charge reaches them from past its edges,
+    with the edges along the other axis where they were,
+    whether or not the direction varies along that other axis.
+    """
+    material = _material_diffusing()
+    shape = dict(pixel_x=12, pixel_y=14)
+    kwargs = dict(width_pixel=16 * u.um, axis_xy=tuple(shape))
+    wavelength = na.linspace(200, 400, axis="wavelength", num=3) * u.AA
+    shape_varying = {a: num for a, num in shape.items() if a not in axis_uniform}
+    index_middle = {axis: shape[axis] // 2 for axis in axis_uniform}
+
+    values = na.random.uniform(1, 100, shape_random=shape_varying)
+    direction = 1
+    if varies:
+        ((axis, num),) = shape_varying.items()
+        direction = na.ScalarArray(np.cos(np.deg2rad(np.linspace(0, 30, num))), axis)
+
+    cases = [
+        (functools.partial(material.signal, noise=False), u.photon),
+        (material.signal_transposed, u.electron),
+        (material.backproject, u.electron),
+    ]
+    for method, unit in cases:
+        result = method(values * unit, wavelength, direction, **kwargs)
+        everywhere = na.broadcast_to(values * unit, shape)
+        expected = method(everywhere, wavelength, direction, **kwargs)[index_middle]
+        assert result.shape == dict(wavelength=3) | shape_varying
+        assert np.allclose(result, expected, rtol=1e-10)
+
+    # a single pixel whose charge re-enters it from every side is the same
+    if not shape_varying:
+        pixel = na.broadcast_to(values * u.photon, {axis: 1 for axis in shape})
+        wrapped = material.signal(pixel, wavelength, noise=False, wrap=True, **kwargs)
+        result = material.signal(values * u.photon, wavelength, noise=False, **kwargs)
+        wrapped = wrapped[{axis: 0 for axis in shape}]
+        assert np.allclose(result, wrapped, rtol=1e-10)
+
+
+def test_signal_expected_uniform_direction() -> None:
+    """
+    Photons which lack the axes of the pixel grid, with a direction which
+    varies along them, are those photons in every pixel of the direction:
+    the expected signal, its transpose and its backprojection have the edges
+    of the grid of the direction.
+    """
+    material = _material_diffusing()
+    shape = dict(pixel_x=12, pixel_y=14)
+    kwargs = dict(width_pixel=16 * u.um, axis_xy=tuple(shape))
+    wavelength = 304 * u.AA
+    direction = _direction_ramp(shape)
+
+    cases = [
+        (functools.partial(material.signal, noise=False), 100 * u.photon),
+        (material.signal_transposed, 100 * u.electron),
+        (material.backproject, 100 * u.electron),
+    ]
+    for method, value in cases:
+        result = method(value, wavelength, direction, **kwargs)
+        everywhere = na.broadcast_to(value, shape)
+        expected = method(everywhere, wavelength, direction, **kwargs)
+        assert result.shape == shape
+        assert np.all(result == expected)
+        # the corner has lost charge which the middle has not
+        corner = result[dict(pixel_x=0, pixel_y=0)]
+        middle = result[dict(pixel_x=6, pixel_y=7)]
+        assert corner < 0.9 * middle
+
+
+def test_signal_noise_uniform() -> None:
+    """
+    The noise of each pixel is drawn together with that of the pixels around
+    it if charge diffuses between pixels,
+    so photons which lack an axis of the pixel grid are then refused,
+    and otherwise each is drawn on its own, with no grid.
+    """
+    material = _material_diffusing()
+    kwargs = dict(width_pixel=16 * u.um, axis_xy=("pixel_x", "pixel_y"))
+    wavelength = 304 * u.AA
+    photons = na.broadcast_to(1000 * u.photon, dict(pixel_y=400))
+
+    with pytest.raises(ValueError, match="both axes"):
+        material.signal(photons, wavelength, **kwargs)
+
+    material = material.replace(diffusion=None)
+    result = material.signal(photons, wavelength, **kwargs)
+    expected = material.signal(photons, wavelength, noise=False, **kwargs)
+    assert result.shape == photons.shape
+    assert result.unit.is_equivalent(u.electron)
+    assert np.abs(result.mean() - expected.mean()) < 0.01 * expected.mean()
+
+
+def test_signal_expected_no_absorption(monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    A pixel which absorbs nothing, such as one whose direction is zero,
+    has the kernel of photons absorbed uniformly in depth,
+    that of the smallest optical depth the kernel is evaluated at,
+    and does not stretch the nodes of the kernel to their largest number.
+    """
+    materials = optika.sensors.materials._materials
+    monkeypatch.setattr(materials, "_tolerance_interpolation_kernel", 1e-4)
+
+    nums = []
+    interpolate_kernel = materials._interpolate_kernel
+
+    def recorded(
+        kernel: Callable[[na.AbstractScalar], na.AbstractScalar],
+        axis_kernel: tuple[str, str],
+    ) -> na.AbstractScalar:
+        """The table of kernels, with its number of nodes written down."""
+        table = interpolate_kernel(kernel, axis_kernel)
+        nums.append(table.shape[materials._axis_interpolation])
+        return table
+
+    monkeypatch.setattr(materials, "_interpolate_kernel", recorded)
+
+    material = _material_diffusing()
+    shape = dict(pixel_x=12, pixel_y=14)
+    width_pixel = 16 * u.um
+    wavelength = 304 * u.AA
+    jx, jy = 5, 6
+
+    direction = _direction_ramp(shape)
+    direction.ndarray[jx, jy] = 0
+    photons = np.zeros(tuple(shape.values()))
+    photons[jx, jy] = 100
+
+    result = material.signal(
+        photons=na.ScalarArray(photons, axes=tuple(shape)) * u.photon,
+        wavelength=wavelength,
+        direction=direction,
+        width_pixel=width_pixel,
+        axis_xy=tuple(shape),
+        noise=False,
+    )
+
+    arguments = material._arguments(wavelength, 1, width_pixel)
+    arguments["absorption"] = (
+        materials._optical_depth_gain_min / material.thickness_substrate
+    )
+    expected = materials._kernel_signal(axis_x="kx", axis_y="ky", **arguments)
+    expected = 100 * u.photon * expected
+    half = expected.outputs.shape["kx"] // 2
+    window = dict(
+        pixel_x=slice(jx - half, jx + half + 1),
+        pixel_y=slice(jy - half, jy + half + 1),
+    )
+
+    assert np.allclose(
+        result[window].ndarray_aligned(tuple(shape)),
+        expected.outputs.ndarray_aligned(("kx", "ky")),
+        rtol=1e-12,
+    )
+    assert np.isclose(result.sum(), expected.outputs.sum())
+    assert nums and max(nums) < materials._num_interpolation_kernel_max
+
+
+@pytest.mark.parametrize(
+    argnames="thickness_implant",
+    argvalues=[
+        0 * u.AA,
+        1500 * u.AA,
+        20 * u.um,
+    ],
+)
+def test_gain(thickness_implant: u.Quantity) -> None:
+    """
+    With diffusion, the electrons measured per absorbed photon are the
+    quantum yield times the average of the differential charge collection
+    efficiency over the depths at which photons are absorbed in the
+    light-sensitive region,
+    for a sensor which absorbs everything at its surface, one which absorbs
+    nothing, an implant which is thicker than the region,
+    and a sensor without an implant, which collects all of the charge.
+    """
+    materials = optika.sensors.materials._materials
+    wavelength = 304 * u.AA
+    thickness_substrate = 14 * u.um
+    cce_backsurface = 0.2
+    diffusion = optika.sensors.diffusion.SlabDiffusionModel(
+        thickness_depletion=7 * u.um,
+    )
+    absorption = na.ScalarArray(
+        ndarray=np.append(0, np.geomspace(1e-12, 1e3, num=31)) / u.um,
+        axes="absorption",
+    )
+
+    result = materials._gain(
+        wavelength=wavelength,
+        absorption=absorption,
+        thickness_implant=thickness_implant,
+        thickness_substrate=thickness_substrate,
+        diffusion=diffusion,
+        width_pixel=8 * u.um,
+        cce_backsurface=cce_backsurface,
+        temperature=300 * u.K,
+    )
+
+    def eta(depth: u.Quantity | na.AbstractScalar) -> na.AbstractScalar:
+        """The differential charge collection efficiency at a depth."""
+        if thickness_implant == 0:
+            return 1 + 0 * depth.value
+        slope = (1 - cce_backsurface) / thickness_implant
+        return np.minimum(cce_backsurface + slope * depth, 1)
+
+    expected = diffusion.average_depth(
+        function=eta,
+        absorption=absorption,
+        thickness_substrate=thickness_substrate,
+        depth_break=thickness_implant,
+    )
+    expected = expected * optika.sensors.quantum_yield_ideal(wavelength)
+
+    assert np.allclose(result, expected, rtol=1e-6)
+    assert np.all(np.isfinite(result.ndarray))
+
+
+def test_backproject_no_implant() -> None:
+    """
+    A sensor without an implant, in which charge diffuses, backprojects the
+    electrons of a uniform image onto that image in the middle of the grid.
+    """
+    material = dataclasses.replace(_material_diffusing(), thickness_implant=0 * u.nm)
+    shape = dict(pixel_x=24, pixel_y=24)
+    kwargs = dict(width_pixel=16 * u.um, axis_xy=tuple(shape))
+    wavelength = 304 * u.AA
+    photons = na.broadcast_to(50 * u.photon, shape)
+
+    # the differential charge collection efficiency divides by the
+    # thickness of the implant, and is one below it all the same
+    with np.errstate(divide="ignore"):
+        electrons = material.signal(photons, wavelength, noise=False, **kwargs)
+        result = material.backproject(electrons, wavelength, **kwargs)
+
+    assert np.all(np.isfinite(result.ndarray))
+    assert np.isclose(result[dict(pixel_x=12, pixel_y=12)], 50 * u.photon, rtol=1e-5)
+
+
+@pytest.mark.parametrize(
+    argnames="kind",
+    argvalues=["smooth", "linear", "capped", "blocks", "nan"],
+)
+def test_interpolate_kernel(kind: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    Interpolating linearly between the evenly spaced nodes gives the kernel
+    to within the tolerance of its largest value for every element,
+    a kernel which is linear needs no more than the first nodes,
+    no kernel is given more than the largest number of nodes,
+    the evaluations after the first are of a few nodes at a time,
+    and an element which is not a number is left as it is.
+    """
+    materials = optika.sensors.materials._materials
+    axis = materials._axis_interpolation
+    axis_kernel = ("kernel_x", "kernel_y")
+    weight = na.ScalarArray(
+        ndarray=np.arange(1, 10).reshape(3, 3) * u.electron / u.photon,
+        axes=axis_kernel,
+    )
+    lower = na.ScalarArray(np.array([-3, 0.5]), axes="element")
+    if kind == "nan":
+        lower = na.ScalarArray(np.array([-3, np.nan]), axes="element")
+
+    nums = []
+
+    def kernel(fraction: na.AbstractScalar) -> na.AbstractScalar:
+        """A kernel which varies with the fraction of the way between the nodes."""
+        if axis in fraction.shape:
+            nums.append(fraction.shape[axis])
+        position = lower + 4 * fraction
+        if kind == "linear":
+            return (1 + position) * weight
+        return np.exp(-np.square(position)) * weight
+
+    if kind == "capped":
+        monkeypatch.setattr(materials, "_num_interpolation_kernel_max", 12)
+    if kind == "blocks":
+        # two elements of nine pixels each, so two nodes at a time
+        monkeypatch.setattr(materials, "_size_kernel_max", 40)
+
+    table = materials._interpolate_kernel(
+        kernel=kernel,
+        axis_kernel=axis_kernel,
+    )
+
+    num = table.shape[axis]
+    assert nums[0] == materials._num_interpolation_kernel
+    if kind == "blocks":
+        assert len(nums) > 2
+        assert max(nums[1:]) == 2
+    else:
+        assert nums[-1] == num
+    if kind == "linear":
+        assert num == materials._num_interpolation_kernel
+    if kind == "capped":
+        assert num == 12
+        return
+
+    fraction = na.linspace(0, 1, axis="p", num=1001)
+    exact = kernel(fraction).ndarray_aligned(("element", "p") + axis_kernel)
+    table = table.ndarray_aligned(("element", axis) + axis_kernel)
+    elements = range(lower.shape["element"])
+    if kind == "nan":
+        assert np.all(np.isnan(table[1]))
+        elements = [0]
+    for e in elements:
+        for a in range(3):
+            for b in range(3):
+                interpolated = np.interp(
+                    fraction.ndarray,
+                    np.linspace(0, 1, num),
+                    table[e, :, a, b].value,
+                )
+                error = np.abs(interpolated - exact[e, :, a, b].value)
+                peak = np.abs(exact[e]).max().value
+                assert np.all(error <= materials._tolerance_interpolation_kernel * peak)
 
 
 class AbstractTestAbstractSensorMaterial(
@@ -774,12 +1712,6 @@ class AbstractTestAbstractSensorMaterial(
         assert result.unit.is_equivalent(u.photon)
 
     @pytest.mark.parametrize(
-        argnames="photons",
-        argvalues=[
-            100 * u.photon,
-        ],
-    )
-    @pytest.mark.parametrize(
         argnames="wavelength",
         argvalues=[
             100 * u.AA,
@@ -792,34 +1724,142 @@ class AbstractTestAbstractSensorMaterial(
             0.5,
         ],
     )
-    def test_photons_absorbed(
+    def test_kernel(
         self,
         a: optika.sensors.materials.AbstractSensorMaterial,
-        photons: u.Quantity | na.AbstractScalar,
         wavelength: u.Quantity | na.AbstractScalar,
         direction: float | na.AbstractScalar,
-    ):
-        # `photons_absorbed` inverts the noiseless `signal` (which uses unit
-        # absorbance), recovering the number of absorbed photons.
+    ) -> None:
+        """
+        Without pixels the kernel is the noiseless signal of one photon in a
+        single pixel, and with them it spreads the same signal over the
+        pixels around it.
+        """
+        axis = ("kernel_x", "kernel_y")
+        signal = a.signal(
+            photons=1 * u.photon,
+            wavelength=wavelength,
+            direction=direction,
+            noise=False,
+        )
+
+        result = a.kernel(wavelength, *axis, direction=direction)
+        assert isinstance(result, na.FunctionArray)
+        assert result.outputs.unit.is_equivalent(u.electron / u.photon)
+        assert na.shape(result.outputs) == dict(kernel_x=1, kernel_y=1)
+        assert np.allclose(result.outputs.sum(axis) * u.photon, signal)
+
+        result = a.kernel(wavelength, *axis, direction=direction, width_pixel=15 * u.um)
+        center = result.outputs[dict(kernel_x=result.outputs.shape["kernel_x"] // 2)]
+        center = center[dict(kernel_y=result.outputs.shape["kernel_y"] // 2)]
+        assert np.all(result.outputs >= 0 * u.electron / u.photon)
+        assert np.all(result.outputs <= center)
+        assert np.allclose(result.outputs.sum(axis) * u.photon, signal, rtol=1e-5)
+
+        with pytest.raises(ValueError, match="num"):
+            a.kernel(wavelength, *axis, direction=direction, num=2)
+
+    @pytest.mark.parametrize(
+        argnames="direction",
+        argvalues=[
+            1,
+            0.5,
+            na.linspace(0.8, 1, axis="detector_x", num=12),
+        ],
+    )
+    @pytest.mark.parametrize(
+        argnames="width_pixel",
+        argvalues=[
+            None,
+            15 * u.um,
+        ],
+    )
+    @pytest.mark.parametrize(
+        argnames="wrap",
+        argvalues=[False, True],
+    )
+    def test_signal_transposed(
+        self,
+        a: optika.sensors.materials.AbstractSensorMaterial,
+        direction: float | na.AbstractScalar,
+        width_pixel: None | u.Quantity,
+        wrap: bool,
+    ) -> None:
+        """
+        The transpose is the adjoint of the noiseless signal,
+        whether or not the charge diffuses,
+        and whether or not each pixel has its own kernel.
+        """
+        axis_xy = ("detector_x", "detector_y")
+        shape = dict(detector_x=12, detector_y=10)
+        wavelength = 100 * u.AA
+        photons = na.random.uniform(0, 100, shape_random=shape) * u.photon
+        electrons = na.random.uniform(0, 100, shape_random=shape) * u.electron
+        kwargs = dict(
+            wavelength=wavelength,
+            direction=direction,
+            width_pixel=width_pixel,
+            axis_xy=axis_xy,
+            wrap=wrap,
+        )
+
+        forward = a.signal(photons, noise=False, **kwargs)
+        result = a.signal_transposed(electrons, **kwargs)
+
+        assert isinstance(na.as_named_array(result), na.AbstractScalar)
+        assert np.allclose(
+            (forward * electrons).sum(axis_xy),
+            (photons * result).sum(axis_xy),
+            rtol=1e-12,
+        )
+
+    @pytest.mark.parametrize(
+        argnames="direction",
+        argvalues=[
+            1,
+            0.5,
+        ],
+    )
+    def test_backproject(
+        self,
+        a: optika.sensors.materials.AbstractSensorMaterial,
+        direction: float | na.AbstractScalar,
+    ) -> None:
+        """
+        The backprojection inverts the noiseless signal (which uses unit
+        absorbance) of the photons absorbed in a single pixel,
+        and of photons absorbed uniformly across a periodic grid of pixels
+        over which the charge diffuses.
+        """
+        wavelength = 100 * u.AA
+        photons = 100 * u.photon
         electrons = a.signal(
             photons=photons,
             wavelength=wavelength,
             direction=direction,
             noise=False,
         )
-        result = a.photons_absorbed(
+        result = a.backproject(
             electrons=electrons,
             wavelength=wavelength,
             direction=direction,
         )
         assert isinstance(na.as_named_array(result), na.AbstractScalar)
         assert result.unit.is_equivalent(u.photon)
-        assert np.allclose(
-            na.as_named_array(result / photons).ndarray.to_value(
-                u.dimensionless_unscaled
-            ),
-            1,
+        assert np.allclose(result, photons)
+
+        axis_xy = ("detector_x", "detector_y")
+        photons = na.broadcast_to(photons, dict(detector_x=12, detector_y=10))
+        kwargs = dict(
+            wavelength=wavelength,
+            direction=direction,
+            width_pixel=15 * u.um,
+            axis_xy=axis_xy,
+            wrap=True,
         )
+        electrons = a.signal(photons, noise=False, **kwargs)
+        result = a.backproject(electrons, **kwargs)
+        assert np.allclose(result, photons, rtol=1e-5)
 
     @pytest.mark.parametrize(
         argnames="electrons",
@@ -1063,22 +2103,27 @@ class AbstractTestAbstractBackIlluminatedSiliconSensorMaterial(
             shape=dict(detector_x=4, detector_y=4),
         )
         kwargs = dict(
-            photons=photons,
             wavelength=304 * u.AA,
             width_pixel=15 * u.um,
         )
-        result = a.signal(axis_xy=axis_xy, **kwargs)
-        assert result.shape == photons.shape
-        assert np.all(result >= 0 * u.electron)
+        for noise in [True, False]:
+            result = a.signal(photons, axis_xy=axis_xy, noise=noise, **kwargs)
+            assert result.shape == photons.shape
+            assert np.all(result >= 0 * u.electron)
 
-        if a.diffusion is not None:
-            with pytest.raises(ValueError, match="axis_xy"):
-                a.signal(**kwargs)
+            if a.diffusion is not None:
+                with pytest.raises(ValueError, match="axis_xy"):
+                    a.signal(photons, noise=noise, **kwargs)
+                with pytest.raises(ValueError, match="axis_xy"):
+                    a.signal_transposed(result, **kwargs)
 
         # pixels of zero width turn off the effect of diffusion,
         # so they need no pixel grid, and do not change the noise
-        result = a.signal(**(kwargs | dict(width_pixel=0 * u.um)))
-        assert result.shape == photons.shape
+        kwargs = kwargs | dict(width_pixel=0 * u.um)
+        for noise in [True, False]:
+            result = a.signal(photons, noise=noise, **kwargs)
+            assert result.shape == photons.shape
+        assert a.signal_transposed(result, **kwargs).shape == photons.shape
         electrons = 100 * u.electron
         result = a.uncertainty(electrons, 304 * u.AA, width_pixel=0 * u.um)
         assert np.all(result == a.uncertainty(electrons, 304 * u.AA))

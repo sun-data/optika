@@ -618,3 +618,38 @@ class TestLinearSystem(
     AbstractTestAbstractLinearSystem,
 ):
     pass
+
+
+@pytest.mark.parametrize("integrate", [True, False])
+@pytest.mark.parametrize("uncertainty", [False, True])
+def test_image_no_wavelength_bins_diffusion(
+    integrate: bool,
+    uncertainty: bool,
+) -> None:
+    """
+    A scene without a wavelength bin gives a sensor in which charge diffuses
+    the image it gives one in which it does not: one without electrons.
+    """
+    scene = _scene_empty(1e3 * u.photon / u.s / u.cm**2 / u.arcsec**2 / u.nm)
+    kwargs = dict(noise=False, integrate=integrate, uncertainty=uncertainty)
+
+    system = optika.systems.LinearSystem(
+        area_effective=_area_effective(),
+        distortion=_distortion(),
+        sensor=_sensor(),
+    )
+    sensor = dataclasses.replace(
+        system.sensor,
+        width_pixel=16 * u.um,
+        material=optika.sensors.materials.e2v_ccd97(),
+    )
+    result = dataclasses.replace(system, sensor=sensor).image(scene, **kwargs)
+    expected = system.image(scene, **kwargs)
+
+    outputs, outputs_expected = result.outputs, expected.outputs
+    if uncertainty:
+        assert isinstance(outputs, na.NormalUncertainScalarArray)
+        assert np.all(outputs.width == outputs_expected.width)
+        outputs, outputs_expected = outputs.nominal, outputs_expected.nominal
+    assert outputs.shape == outputs_expected.shape
+    assert np.all(outputs == outputs_expected)

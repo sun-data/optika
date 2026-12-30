@@ -249,8 +249,9 @@ class AbstractImagingSensor(
         once, so `electrons` is already summed over wavelength, and the read
         noise is added once.
 
-        This is the one readout of every exposure: :meth:`expose` and
-        :meth:`uncertainty` call it when they integrate over wavelength, and
+        This is the one readout of every exposure: :meth:`expose` calls it,
+        for the electrons and for their uncertainty, when it integrates over
+        wavelength, and
         an optical system which exposes the sensor a few wavelengths at a
         time, such as :meth:`optika.systems.LinearSystem.image` or
         :meth:`optika.systems.SequentialSystem.image` with a `chunk_size`, sums
@@ -314,9 +315,8 @@ class AbstractImagingSensor(
         :meth:`readout`, though not its noise.
 
         The bins sum back to the readout.
-        :meth:`photons_absorbed` uses it to invert an exposure integrated over
-        wavelength, and :meth:`optika.systems.LinearSystem.backproject` to
-        backproject one.
+        :meth:`backproject` and :meth:`optika.systems.LinearSystem.backproject`
+        use it to backproject an exposure integrated over wavelength.
 
         Parameters
         ----------
@@ -343,6 +343,231 @@ class AbstractImagingSensor(
         electrons = self.readout(image.outputs.sum(axis_wavelength), noise)
         inputs = _collapse_wavelength(image.inputs, axis_wavelength)
         return dataclasses.replace(image, inputs=inputs, outputs=electrons)
+
+    @staticmethod
+    def _axis_wavelength(
+        image: na.FunctionArray[
+            na.SpectralPositionalVectorArray,
+            na.AbstractScalar,
+        ],
+        axis_wavelength: None | str,
+    ) -> str:
+        """
+        The logical axis of an image corresponding to changing wavelength,
+        the only axis of its wavelengths if `axis_wavelength` is :obj:`None`.
+        """
+        if axis_wavelength is None:
+            shape_wavelength = na.shape(image.inputs.wavelength)
+            if len(shape_wavelength) != 1:  # pragma: nocover
+                raise ValueError(
+                    f"if `axis_wavelength` is `None`, `image.inputs.wavelength` "
+                    f"must have exactly one logical axis, got {shape_wavelength}."
+                )
+            (axis_wavelength,) = shape_wavelength
+        return axis_wavelength
+
+    def _pixels_uniform(
+        self,
+        image: na.AbstractScalar | u.Quantity,
+    ) -> tuple[na.AbstractScalar | u.Quantity, tuple[str, ...]]:
+        """
+        An image without the axes of the pixel grid, :attr:`axis_pixel`,
+        which it has a single element along, and the names of those axes.
+
+        An image with a single element along an axis of the pixel grid does
+        not vary along it, like an image which lacks the axis,
+        and the :attr:`material` takes an image which lacks an axis to be the
+        same in every pixel along it, without end.
+        An axis which the sensor itself has a single pixel along is kept,
+        since an image along it covers the whole sensor.
+
+        Parameters
+        ----------
+        image
+            The values of an image in each pixel.
+        """
+        shape = na.shape(image)
+        num_pixel = self.num_pixel
+        num = (None, None) if num_pixel is None else (num_pixel.x, num_pixel.y)
+        axis_uniform = tuple(
+            axis
+            for axis, num_axis in zip((self.axis_pixel.x, self.axis_pixel.y), num)
+            if shape.get(axis) == 1 and num_axis != 1
+        )
+        if axis_uniform:
+            image = image[{axis: 0 for axis in axis_uniform}]
+        return image, axis_uniform
+
+    @staticmethod
+    def _pixels_restored(
+        image: na.AbstractScalar,
+        axis_uniform: tuple[str, ...],
+    ) -> na.AbstractScalar:
+        """
+        An image with a single element along each of the axes which
+        :meth:`_pixels_uniform` took from it, after its other axes,
+        unless it varies along one of them after all,
+        as it does if `direction` does.
+
+        Parameters
+        ----------
+        image
+            The values of an image in each pixel.
+        axis_uniform
+            The names of the axes given by :meth:`_pixels_uniform`.
+        """
+        shape = na.shape(image)
+        axis_missing = tuple(axis for axis in axis_uniform if axis not in shape)
+        if axis_missing:
+            image = na.as_named_array(image).add_axes(axis_missing)
+            image = image.transpose(tuple(shape) + axis_missing)
+        return image
+
+    def _check_axis_kernel(
+        self,
+        axis_x: str,
+        axis_y: str,
+        **arrays: float | u.Quantity | na.AbstractScalar,
+    ) -> None:
+        """
+        Raise a :class:`ValueError` if an axis of the kernel is also an axis
+        of one of its arguments, such as a direction which varies over the
+        pixel grid.
+
+        Parameters
+        ----------
+        axis_x
+            The name of the horizontal axis of the kernel.
+        axis_y
+            The name of the vertical axis of the kernel.
+        arrays
+            The arguments the kernel varies along, by name.
+        """
+        for name, array in arrays.items():
+            for axis in (axis_x, axis_y):
+                if axis in na.shape(array):
+                    raise ValueError(
+                        f"The axes of the kernel, {(axis_x, axis_y)}, must not be "
+                        f"axes of `{name}`, which has the shape {na.shape(array)}."
+                    )
+
+    def kernel(
+        self,
+        wavelength: u.Quantity | na.AbstractScalar,
+        axis_x: str,
+        axis_y: str,
+        direction: float | na.AbstractScalar = 1,
+        num: None | int = None,
+    ) -> na.FunctionArray[na.Cartesian2dVectorArray, na.AbstractScalar]:
+        """
+        The expected number of electrons measured in the pixel a photon is
+        absorbed in and in each of the pixels around it, per absorbed photon,
+        using the
+        :meth:`~optika.sensors.materials.AbstractSensorMaterial.kernel`
+        of :attr:`material`.
+
+        :meth:`expose` without noise spreads the photons absorbed in each pixel
+        with this kernel, so it is the point-spread function of the sensor.
+        It is centered on its middle pixel.
+        A `direction` which varies over the pixel grid, as produced by
+        :meth:`collect`, gives each pixel a kernel of its own,
+        so the axes of the kernel must be named differently from the axes of
+        the pixel grid, :attr:`axis_pixel`.
+
+        Parameters
+        ----------
+        wavelength
+            The vacuum wavelength of the absorbed photons.
+        axis_x
+            The name of the axis of the kernel along the horizontal axis of
+            the pixel grid.
+        axis_y
+            The name of the axis of the kernel along the vertical axis of the
+            pixel grid.
+        direction
+            The cosine of the refracted angle inside the light-sensitive
+            region, as produced by :meth:`collect`.
+        num
+            The number of pixels along each axis of the kernel,
+            which must be odd so that the kernel is centered on the pixel the
+            photon was absorbed in.
+            If :obj:`None` (the default), the kernel is made just large enough
+            to leave out no more than one part in a million of the charge,
+            or is a single pixel if charge does not diffuse,
+            and a :class:`ValueError` is raised if that takes more than 101
+            pixels, which usually means that a width is in the wrong unit.
+        """
+        self._check_axis_kernel(
+            axis_x=axis_x,
+            axis_y=axis_y,
+            wavelength=wavelength,
+            direction=direction,
+        )
+
+        return self.material.kernel(
+            wavelength=wavelength,
+            axis_x=axis_x,
+            axis_y=axis_y,
+            direction=direction,
+            width_pixel=self.width_pixel,
+            num=num,
+        )
+
+    def kernel_variance(
+        self,
+        wavelength: u.Quantity | na.AbstractScalar,
+        axis_x: str,
+        axis_y: str,
+        direction: float | na.AbstractScalar = 1,
+        num: None | int = None,
+    ) -> na.FunctionArray[na.Cartesian2dVectorArray, na.AbstractScalar]:
+        """
+        The variance of the electrons measured in the pixel a photon is
+        absorbed in and in each of the pixels around it, per absorbed photon.
+
+        This is the :meth:`kernel` times the variance-to-mean ratio of the
+        measured electrons given by the
+        :meth:`~optika.sensors.materials.AbstractSensorMaterial.uncertainty`
+        of :attr:`material`,
+        so spreading the photons absorbed in each pixel with it gives the
+        variance of the noise in each pixel that :meth:`expose` reports with
+        `uncertainty`, without the read noise.
+
+        Parameters
+        ----------
+        wavelength
+            The vacuum wavelength of the absorbed photons.
+        axis_x
+            The name of the axis of the kernel along the horizontal axis of
+            the pixel grid, as in :meth:`kernel`.
+        axis_y
+            The name of the axis of the kernel along the vertical axis of the
+            pixel grid, as in :meth:`kernel`.
+        direction
+            The cosine of the refracted angle inside the light-sensitive
+            region, as produced by :meth:`collect`.
+        num
+            The number of pixels along each axis of the kernel,
+            as in :meth:`kernel`.
+        """
+        kernel = self.kernel(
+            wavelength=wavelength,
+            axis_x=axis_x,
+            axis_y=axis_y,
+            direction=direction,
+            num=num,
+        )
+
+        electron = 1 * u.electron
+        uncertainty = self.material.uncertainty(
+            electrons=electron,
+            wavelength=wavelength,
+            direction=direction,
+            width_pixel=self.width_pixel,
+        )
+        vmr = np.square(uncertainty) / electron
+
+        return kernel.replace(outputs=vmr * kernel.outputs)
 
     def expose(
         self,
@@ -376,6 +601,13 @@ class AbstractImagingSensor(
         then summed over wavelength into a single :meth:`readout`, which adds
         the sensor's :attr:`read_noise` once.
 
+        Without noise, the result is the expected number of electrons in each
+        pixel, the photons absorbed in each pixel spread over the pixels
+        around it with the :meth:`kernel`,
+        and the charge which diffuses past the edge of the sensor is lost.
+        This is a linear map of the image,
+        whose transpose is :meth:`expose_transposed`.
+
         Parameters
         ----------
         image
@@ -383,6 +615,16 @@ class AbstractImagingSensor(
             wavelength and pixel position.
             The wavelength inputs (``image.inputs.wavelength``) must be the
             bin *edges*, not the centers.
+            An image which does not vary along an axis of the pixel grid,
+            such as a flat field, may be given without that axis,
+            or with a single element along it,
+            unless the sensor has a single pixel along that axis.
+            It is then the same in every pixel along that axis, without end,
+            so no charge is lost past an edge of the sensor along it,
+            and the result has the shape of the image.
+            Noise cannot be added to such an image if charge diffuses between
+            the pixels, since the noise of each pixel is drawn together with
+            that of the pixels around it.
         direction
             The cosine of the refracted angle inside the light-sensitive region
             in each pixel, as produced by :meth:`collect`.
@@ -406,24 +648,21 @@ class AbstractImagingSensor(
         uncertainty
             Whether to attach the standard deviation of the measurement noise to
             the result as a
-            :class:`~named_arrays.NormalUncertainScalarArray`, computed with
-            :meth:`uncertainty`.
-            The width uses the *expected* electrons, so the noiseless signal
-            model is only re-evaluated when `noise` is also :obj:`True`.
+            :class:`~named_arrays.NormalUncertainScalarArray`.
+            This uses the analytic noise model of the material,
+            :meth:`~optika.sensors.materials.AbstractSensorMaterial.uncertainty`,
+            evaluated at the *expected* electrons,
+            and, if `integrate`, sums the variances over wavelength and adds
+            the variance of the :attr:`read_noise` once.
+            The noiseless signal model is only re-evaluated when `noise` is
+            also :obj:`True`.
         """
-        if axis_wavelength is None:
-            shape_wavelength = na.shape(image.inputs.wavelength)
-            if len(shape_wavelength) != 1:  # pragma: nocover
-                raise ValueError(
-                    f"if `axis_wavelength` is `None`, `image.inputs.wavelength` "
-                    f"must have exactly one logical axis, got {shape_wavelength}."
-                )
-            (axis_wavelength,) = shape_wavelength
+        axis_wavelength = self._axis_wavelength(image, axis_wavelength)
 
         if timedelta is None:
             timedelta = self.timedelta_exposure
 
-        photons = image.outputs * timedelta
+        photons, axis_uniform = self._pixels_uniform(image.outputs * timedelta)
         wavelength = image.inputs.wavelength.cell_centers(axis_wavelength)
 
         def signal(noise: bool) -> na.AbstractScalar:
@@ -442,7 +681,7 @@ class AbstractImagingSensor(
             # the width uses the expected electrons, which are the same as the
             # nominal result unless `noise` added a realization
             expected = result if not noise else image.replace(outputs=signal(False))
-            width = self.uncertainty(
+            width = self._uncertainty(
                 expected,
                 direction=direction,
                 axis_wavelength=axis_wavelength,
@@ -453,17 +692,101 @@ class AbstractImagingSensor(
             # a real sensor reads out all wavelengths at once
             result = self._integrate(result, axis_wavelength, noise)
 
+        outputs = self._pixels_restored(result.outputs, axis_uniform)
+
         if uncertainty:
-            result = result.replace(
-                outputs=na.NormalUncertainScalarArray(
-                    nominal=result.outputs,
-                    width=width.outputs,
-                ),
+            outputs = na.NormalUncertainScalarArray(
+                nominal=outputs,
+                width=self._pixels_restored(width.outputs, axis_uniform),
             )
 
-        return result
+        return result.replace(outputs=outputs)
 
-    def photons_absorbed(
+    def expose_transposed(
+        self,
+        image: na.FunctionArray[
+            na.SpectralPositionalVectorArray,
+            na.AbstractScalar,
+        ],
+        direction: float | na.AbstractScalar = 1,
+        axis_wavelength: None | str = None,
+        timedelta: None | u.Quantity | na.AbstractScalar = None,
+    ) -> na.FunctionArray[
+        na.SpectralPositionalVectorArray,
+        na.AbstractScalar,
+    ]:
+        """
+        The transpose of :meth:`expose` without noise,
+        which is a linear map from the photon flux incident on each pixel to
+        the electrons measured in each pixel.
+
+        This is the exact adjoint of :meth:`expose` for a photon flux,
+        so it gives the gradient of a function of the measured electrons,
+        such as the misfit of a model to a measurement,
+        with respect to the photon flux.
+        It does not invert :meth:`expose`; see :meth:`backproject`.
+
+        The transpose of the sum over wavelength of a single readout, as
+        produced by :meth:`expose` with ``integrate=True``, gives every
+        wavelength bin the whole readout, so an image without a wavelength axis
+        is treated as such a readout.
+
+        Parameters
+        ----------
+        image
+            The electrons measured in each pixel, as a function of wavelength
+            and pixel position, or of pixel position alone for a single
+            readout.
+            The wavelength inputs (``image.inputs.wavelength``) must be the
+            bin *edges* the result is computed on, not the centers,
+            even for a single readout.
+            An image which does not vary along an axis of the pixel grid,
+            such as a flat field, may be given without that axis,
+            or with a single element along it,
+            unless the sensor has a single pixel along that axis.
+            It is then the same in every pixel along that axis, without end,
+            so no charge is lost past an edge of the sensor along it,
+            and the result has the shape of the image.
+        direction
+            The cosine of the refracted angle inside the light-sensitive region,
+            matching the value passed to :meth:`expose`.
+        axis_wavelength
+            The logical axis of `image` corresponding to changing wavelength.
+            If :obj:`None` (the default), ``image.inputs.wavelength`` must have
+            only one logical axis.
+        timedelta
+            The exposure time of the measurement.
+            If :obj:`None` (the default), the value in :attr:`timedelta_exposure`
+            will be used.
+        """
+        axis_wavelength = self._axis_wavelength(image, axis_wavelength)
+
+        if timedelta is None:
+            timedelta = self.timedelta_exposure
+
+        wavelength = image.inputs.wavelength.cell_centers(axis_wavelength)
+        electrons, axis_uniform = self._pixels_uniform(image.outputs)
+
+        result = self.material.signal_transposed(
+            electrons=electrons,
+            wavelength=wavelength,
+            direction=direction,
+            width_pixel=self.width_pixel,
+            axis_xy=(self.axis_pixel.x, self.axis_pixel.y),
+        )
+
+        # every wavelength bin gets a value, even from a material which does
+        # not depend on wavelength
+        result = na.broadcast_to(
+            result,
+            na.broadcast_shapes(na.shape(result), na.shape(wavelength)),
+        )
+        result = self._pixels_restored(result, axis_uniform)
+
+        # the transpose of multiplying the flux by the exposure time
+        return dataclasses.replace(image, outputs=result * timedelta)
+
+    def backproject(
         self,
         image: na.FunctionArray[
             na.SpectralPositionalVectorArray,
@@ -478,15 +801,20 @@ class AbstractImagingSensor(
         na.AbstractScalar,
     ]:
         """
-        Invert :meth:`expose`, mapping the electrons measured in each pixel back
-        into a photon flux absorbed by the light-sensitive region.
+        Map the electrons measured in each pixel back onto the photon flux
+        absorbed by the light-sensitive region of each pixel.
+
+        This uses the
+        :meth:`~optika.sensors.materials.AbstractSensorMaterial.backproject`
+        of :attr:`material`, which divides out the quantum yield and the
+        charge collection efficiency, and spreads the electrons back over the
+        pixels they could have come from.
+        Without diffusion it is the inverse of :meth:`expose` without noise.
 
         The absorbance is *not* restored, since :meth:`expose` runs the
         detector with an absorbance of one (the absorbance is usually accounted
-        for elsewhere, such as in the effective area of an optical system), so
-        this only divides out the quantum yield, the charge collection
-        efficiency, and the exposure time. It is the deterministic inverse of
-        :meth:`expose`; the sensor noise is not undone.
+        for elsewhere, such as in the effective area of an optical system),
+        and the sensor noise is not undone.
 
         Parameters
         ----------
@@ -494,7 +822,15 @@ class AbstractImagingSensor(
             The electrons measured in each pixel, as a function of wavelength
             and pixel position.
             The wavelength inputs (``image.inputs.wavelength``) must be the
-            bin *edges*, not the centers.
+            bin *edges* the result is computed on, not the centers,
+            even if `integrate` is :obj:`True`.
+            An image which does not vary along an axis of the pixel grid,
+            such as a flat field, may be given without that axis,
+            or with a single element along it,
+            unless the sensor has a single pixel along that axis.
+            It is then the same in every pixel along that axis, without end,
+            so no charge is lost past an edge of the sensor along it,
+            and the result has the shape of the image.
         direction
             The cosine of the refracted angle inside the light-sensitive region,
             matching the value passed to :meth:`expose`.
@@ -511,37 +847,42 @@ class AbstractImagingSensor(
             produced by :meth:`expose` with ``integrate=True``).
             If :obj:`True` (the default), the readout is spread evenly across
             the wavelength bins with :meth:`spread_readout` before the
-            per-wavelength inverse, mirroring the integration performed by
-            :meth:`expose`.
+            per-wavelength backprojection, mirroring the integration performed
+            by :meth:`expose`.
         """
-        if axis_wavelength is None:
-            shape_wavelength = na.shape(image.inputs.wavelength)
-            if len(shape_wavelength) != 1:  # pragma: nocover
-                raise ValueError(
-                    f"if `axis_wavelength` is `None`, `image.inputs.wavelength` "
-                    f"must have exactly one logical axis, got {shape_wavelength}."
-                )
-            (axis_wavelength,) = shape_wavelength
+        axis_wavelength = self._axis_wavelength(image, axis_wavelength)
 
         if timedelta is None:
             timedelta = self.timedelta_exposure
 
-        electrons = image.outputs
+        electrons, axis_uniform = self._pixels_uniform(image.outputs)
 
         if integrate:
             # spread the integrated readout uniformly across the wavelength bins
             num_wavelength = na.shape(image.inputs.wavelength)[axis_wavelength] - 1
             electrons = self.spread_readout(electrons, num_wavelength)
 
-        photons = self.material.photons_absorbed(
+        wavelength = image.inputs.wavelength.cell_centers(axis_wavelength)
+
+        photons = self.material.backproject(
             electrons=electrons,
-            wavelength=image.inputs.wavelength.cell_centers(axis_wavelength),
+            wavelength=wavelength,
             direction=direction,
+            width_pixel=self.width_pixel,
+            axis_xy=(self.axis_pixel.x, self.axis_pixel.y),
         )
+
+        # every wavelength bin gets a value, even from a material which does
+        # not depend on wavelength
+        photons = na.broadcast_to(
+            photons,
+            na.broadcast_shapes(na.shape(photons), na.shape(wavelength)),
+        )
+        photons = self._pixels_restored(photons, axis_uniform)
 
         return dataclasses.replace(image, outputs=photons / timedelta)
 
-    def uncertainty(
+    def _uncertainty(
         self,
         image: na.FunctionArray[
             na.SpectralPositionalVectorArray,
@@ -556,7 +897,7 @@ class AbstractImagingSensor(
     ]:
         """
         Compute the standard deviation of the noise in an image of electrons
-        measured by the sensor.
+        measured by the sensor, for :meth:`expose`.
 
         This uses the material's analytic per-wavelength noise model
         (:meth:`~optika.sensors.materials.AbstractSensorMaterial.uncertainty`),
@@ -570,7 +911,7 @@ class AbstractImagingSensor(
         Parameters
         ----------
         image
-            The electrons measured in each pixel, as a function of wavelength
+            The expected electrons in each pixel, as a function of wavelength
             and pixel position.
             The wavelength inputs (``image.inputs.wavelength``) must be the
             bin *edges*, not the centers.
@@ -587,14 +928,7 @@ class AbstractImagingSensor(
             :attr:`read_noise` is added once.
             Defaults to :obj:`True`, matching :meth:`expose`.
         """
-        if axis_wavelength is None:
-            shape_wavelength = na.shape(image.inputs.wavelength)
-            if len(shape_wavelength) != 1:  # pragma: nocover
-                raise ValueError(
-                    f"if `axis_wavelength` is `None`, `image.inputs.wavelength` "
-                    f"must have exactly one logical axis, got {shape_wavelength}."
-                )
-            (axis_wavelength,) = shape_wavelength
+        axis_wavelength = self._axis_wavelength(image, axis_wavelength)
 
         uncertainty = self.material.uncertainty(
             electrons=image.outputs,

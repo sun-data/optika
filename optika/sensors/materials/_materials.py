@@ -1,8 +1,9 @@
-from typing import Literal
+from typing import Any, Callable, Literal
 from typing_extensions import Self
 import abc
 import functools
 import dataclasses
+import math
 import numpy as np
 import scipy.optimize
 import astropy.units as u
@@ -25,7 +26,13 @@ from ._ramanathan_2020 import (
     electrons_measured,
 )
 from ..diffusion import AbstractDiffusionModel
-from ..diffusion._models import _check_diffusion, _spreads
+from ..diffusion._models import (
+    _check_diffusion,
+    _spreads,
+    _check_num,
+    _indices_kernel,
+)
+from ._blur import _blur, _axis_interpolation
 
 __all__ = [
     "energy_bandgap",
@@ -44,6 +51,7 @@ __all__ = [
     "electrons_measured_approx",
     "signal",
     "vmr_signal",
+    "kernel_signal",
     "AbstractSensorMaterial",
     "IdealSensorMaterial",
     "AbstractSiliconSensorMaterial",
@@ -1126,8 +1134,8 @@ def signal(
         If :obj:`None` (the default), charge does not diffuse.
         The electrons of each photon spread over pixels of width
         `width_pixel`, which must be given with it, along the pixel grid
-        given by `axis_xy`, which the ``"monte-carlo"`` method needs too
-        unless the pixels have zero width.
+        given by `axis_xy`, which must be given with it too unless the
+        pixels have zero width.
     width_pixel
         The size of a single pixel on the sensor.
         A scalar gives square pixels; a
@@ -1147,13 +1155,22 @@ def signal(
         photon using :func:`electrons_measured`, including shot, Fano, and
         recombination noise as well as charge diffusion.
         The `expected` method adds no noise and just returns the expected
-        number of electrons in each pixel; since it is a per-pixel expectation,
-        it does not apply charge diffusion.
+        number of electrons in each pixel.
+        With `diffusion`, the electrons of the photons absorbed in each pixel
+        are spread over the pixels around it with :func:`kernel_signal`,
+        with the same boundary as the `monte-carlo` method, given by `wrap`.
     axis_xy
         The two logical axes corresponding to the pixel grid of the sensor
         along which electrons diffuse.
         Only used if `diffusion` is given, and then required unless the
         pixels have zero width.
+        Photons which lack one of these axes, as `wavelength` and `absorption`
+        do, are the same in every pixel along it, without end.
+        The `expected` method then loses no charge past an edge along that
+        axis, and its result lacks the axis too.
+        The `monte-carlo` method refuses them if charge diffuses between
+        pixels, since it draws the electrons measured in each pixel together
+        with those of the pixels around it.
     wrap
         Controls how diffused charge is treated at the edges of the pixel grid.
         If :obj:`False` (the default), charge that diffuses past the edge of the
@@ -1236,17 +1253,20 @@ def signal(
     )
 
     if method == "expected":
-        iqy = quantum_yield_ideal(
+        return _spread(
+            values=absorbance * photons_expected.to(u.ph),
             wavelength=wavelength,
-            temperature=temperature,
-        )
-
-        cce = charge_collection_efficiency(
             absorption=absorption,
             thickness_implant=thickness_implant,
+            thickness_substrate=thickness_substrate,
+            diffusion=diffusion,
+            width_pixel=width_pixel,
             cce_backsurface=cce_backsurface,
+            temperature=temperature,
+            axis_xy=axis_xy,
+            wrap=wrap,
+            transpose=False,
         )
-        return iqy * absorbance * cce * photons_expected.to(u.ph)
 
     elif method == "monte-carlo":
 
@@ -1603,6 +1623,69 @@ def vmr_signal(
         direction_substrate=direction_substrate,
     )
 
+    return _vmr_signal(
+        wavelength=wavelength,
+        absorption=absorption,
+        thickness_implant=thickness_implant,
+        thickness_substrate=thickness_substrate,
+        diffusion=diffusion,
+        width_pixel=width_pixel,
+        cce_backsurface=cce_backsurface,
+        temperature=temperature,
+        shot=shot,
+        fano=fano,
+        pcc=pcc,
+    )
+
+
+def _vmr_signal(
+    wavelength: u.Quantity | na.AbstractScalar,
+    absorption: u.Quantity | na.AbstractScalar,
+    thickness_implant: u.Quantity | na.AbstractScalar,
+    thickness_substrate: u.Quantity | na.AbstractScalar,
+    diffusion: None | AbstractDiffusionModel,
+    width_pixel: (
+        None | u.Quantity | na.AbstractScalar | na.AbstractCartesian2dVectorArray
+    ),
+    cce_backsurface: u.Quantity | na.AbstractScalar,
+    temperature: u.Quantity | na.AbstractScalar,
+    shot: bool = True,
+    fano: bool = True,
+    pcc: bool = True,
+) -> na.AbstractScalar:
+    """
+    The body of :func:`vmr_signal`,
+    given the absorption coefficient per unit perpendicular depth.
+
+    Parameters
+    ----------
+    wavelength
+        The vacuum wavelength of the absorbed photons.
+    absorption
+        The absorption coefficient of the light-sensitive region,
+        per unit perpendicular depth.
+    thickness_implant
+        The thickness of the implant layer.
+    thickness_substrate
+        The thickness of the entire light-sensitive region of the device.
+    diffusion
+        A model of the lateral diffusion of charge in the sensor,
+        or :obj:`None` if charge does not diffuse.
+    width_pixel
+        The size of a single pixel on the sensor,
+        required if `diffusion` is given.
+    cce_backsurface
+        The differential charge collection efficiency on the back surface
+        of the sensor.
+    temperature
+        The temperature of the light-sensitive silicon layer.
+    shot
+        Whether to include shot noise in the result.
+    fano
+        Whether to include the Fano noise in the result.
+    pcc
+        Whether to include noise due to partial charge collection in the result.
+    """
     iqy = quantum_yield_ideal(
         wavelength=wavelength,
         temperature=temperature,
@@ -1680,6 +1763,823 @@ def vmr_signal(
     return result * u.photon
 
 
+def kernel_signal(
+    wavelength: u.Quantity | na.ScalarArray,
+    *,
+    axis_x: str,
+    axis_y: str,
+    direction: float | na.AbstractScalar = 1,
+    n: complex | na.AbstractScalar = 1,
+    n_substrate: None | complex | na.AbstractScalar = None,
+    thickness_implant: u.Quantity | na.AbstractScalar = _thickness_implant,
+    thickness_substrate: None | u.Quantity | na.AbstractScalar = None,
+    diffusion: None | AbstractDiffusionModel = None,
+    width_pixel: (
+        None | u.Quantity | na.AbstractScalar | na.AbstractCartesian2dVectorArray
+    ) = None,
+    cce_backsurface: u.Quantity | na.AbstractScalar = _cce_backsurface,
+    temperature: u.Quantity | na.ScalarArray = 300 * u.K,
+    num: None | int = None,
+) -> na.FunctionArray[na.Cartesian2dVectorArray, na.AbstractScalar]:
+    r"""
+    The expected number of electrons measured in the pixel a photon is
+    absorbed in and in each of the pixels around it, per absorbed photon,
+    averaged over the position of the photon within its pixel and over the
+    depth at which it is absorbed.
+
+    This is the kernel the ``"expected"`` method of :func:`signal` spreads the
+    photons absorbed in each pixel with,
+    and the mean of the electrons the ``"monte-carlo"`` method measures
+    around each one.
+    Its sum is the expected number of electrons measured per absorbed photon,
+    the quantum yield times the charge collection efficiency,
+    except for the electrons which land beyond the kernel.
+
+    Parameters
+    ----------
+    wavelength
+        The vacuum wavelength of the absorbed photons.
+    axis_x
+        The name of the horizontal axis of the kernel.
+    axis_y
+        The name of the vertical axis of the kernel.
+    direction
+        The cosine of the incidence angle.
+    n
+        The complex index of refraction of the ambient medium.
+    n_substrate
+        The complex index of refraction of the light-sensitive material.
+        If :obj:`None` (the default), the result of
+        :meth:`optika.chemicals.Chemical.n` for silicon will be used.
+    thickness_implant
+        The thickness of the implant layer.
+        Default is the value given in :cite:t:`Stern1994`.
+    thickness_substrate
+        The thickness of the entire light-sensitive region of the device.
+        Required if `diffusion` is given, since the thickness of the
+        field-free region, and so how far the charge spreads, depends on it.
+        Otherwise, if :obj:`None` (the default), the value given in
+        :cite:t:`Stern1994` is used.
+    diffusion
+        A model of the lateral diffusion of charge in the sensor.
+        If :obj:`None` (the default), charge does not diffuse,
+        so all of it is measured in the pixel the photon was absorbed in.
+    width_pixel
+        The size of a single pixel on the sensor.
+        Only used, and then required, if `diffusion` is given.
+        A scalar gives square pixels; a
+        :class:`named_arrays.AbstractCartesian2dVectorArray`
+        gives rectangular pixels.
+        A pixel of zero width turns off the effect of diffusion.
+    cce_backsurface
+        The differential charge collection efficiency on the back surface
+        of the sensor.
+        Default is the value given in :cite:t:`Stern1994`.
+    temperature
+        The temperature of the light-sensitive silicon layer.
+    num
+        The number of pixels along each axis of the kernel,
+        which must be odd so that the kernel is centered on the pixel the
+        photon was absorbed in.
+        If :obj:`None` (the default), the kernel is made just large enough
+        to leave out no more than one part in a million of the charge
+        created at any depth, or is a single pixel if charge does not
+        diffuse,
+        and a :class:`ValueError` is raised if that takes more than 101
+        pixels, which usually means that a width is in the wrong unit.
+
+    Examples
+    --------
+
+    Plot the middle row of the kernel of an e2v CCD97 with 16-micron pixels
+    for photons of two wavelengths, one absorbed near the back surface and one
+    absorbed throughout the substrate.
+
+    .. jupyter-execute::
+
+        import matplotlib.pyplot as plt
+        import astropy.units as u
+        import named_arrays as na
+        import optika
+
+        # Define the light-sensitive material of the sensor
+        material = optika.sensors.materials.e2v_ccd97()
+
+        # Define the wavelengths of the incident photons
+        wavelength = na.ScalarArray([304, 6000] * u.AA, axes="wavelength")
+
+        # Compute the kernel for each wavelength
+        kernel = optika.sensors.kernel_signal(
+            wavelength=wavelength,
+            axis_x="x",
+            axis_y="y",
+            thickness_implant=material.thickness_implant,
+            thickness_substrate=material.thickness_substrate,
+            diffusion=material.diffusion,
+            width_pixel=16 * u.um,
+            cce_backsurface=material.cce_backsurface,
+        )
+
+        # Select the middle row of the kernel
+        row = kernel.outputs[dict(y=kernel.outputs.shape["y"] // 2)]
+
+        # Plot the middle row of the kernel for each wavelength
+        fig, ax = plt.subplots(constrained_layout=True)
+        na.plt.plot(
+            kernel.inputs.x,
+            row.to(u.electron / u.photon).value,
+            axis="x",
+            ax=ax,
+            label=wavelength.to_string_array(),
+        );
+        ax.set_yscale("log");
+        ax.set_xlabel("pixel offset");
+        ax.set_ylabel("electrons per photon");
+        ax.legend();
+
+    The sum of the kernel is the expected number of electrons measured per
+    absorbed photon,
+
+    .. jupyter-execute::
+
+        kernel.outputs.sum(("x", "y"))
+
+    Notes
+    -----
+
+    A photon absorbed at a depth :math:`z` creates :math:`\overline{n}`
+    electrons on average, where :math:`\overline{n}` is the quantum yield,
+    of which a fraction :math:`\eta(z)` survive the implant layer,
+    where :math:`\eta` is the differential charge collection efficiency of
+    :func:`charge_collection_efficiency`.
+    The survivors are collected in the pixel :math:`k` pixels from the one the
+    photon was absorbed in with probability :math:`K_k(z)`,
+    the kernel of
+    :meth:`optika.sensors.diffusion.AbstractDiffusionModel.kernel`
+    of `diffusion` at that depth.
+    The kernel of the signal is then
+
+    .. math::
+
+        \mathcal{K}_k = \overline{n} \left\langle \eta(z) \, K_k(z) \right\rangle,
+
+    where :math:`\left\langle \cdot \right\rangle` is the average over the
+    depth at which photons are absorbed in the light-sensitive region,
+    :meth:`optika.sensors.diffusion.AbstractDiffusionModel.average_depth`.
+    The integrand has a kink where the implant ends, so the average is split
+    there, as in :func:`vmr_signal`.
+
+    Since the average is over the photons absorbed in the light-sensitive
+    region, as in the Monte Carlo simulation of :func:`electrons_measured`,
+    the sum of the kernel with `diffusion` differs from the result of
+    :func:`charge_collection_efficiency`, which assumes a substrate of
+    infinite thickness, for photons which the substrate absorbs weakly.
+    For a substrate 14 microns thick the difference is less than one part in
+    :math:`10^7` between 20 and 5000 angstroms,
+    and grows to a few tenths of a percent at 1 angstrom and at 1 micron.
+    """
+    _check_diffusion(diffusion, thickness_substrate, width_pixel)
+
+    if thickness_substrate is None:
+        thickness_substrate = _thickness_substrate
+
+    if n_substrate is None:
+        n_substrate = optika.chemicals.Chemical("Si").n(wavelength)
+
+    direction_substrate = optika.materials.snells_law_scalar(
+        cos_incidence=direction,
+        index_refraction=n,
+        index_refraction_new=n_substrate,
+    )
+
+    absorption = absorption_effective(
+        wavelength=wavelength,
+        n_substrate=n_substrate,
+        direction_substrate=direction_substrate,
+    )
+
+    return _kernel_signal(
+        wavelength=wavelength,
+        absorption=absorption,
+        thickness_implant=thickness_implant,
+        thickness_substrate=thickness_substrate,
+        diffusion=diffusion,
+        width_pixel=width_pixel,
+        cce_backsurface=cce_backsurface,
+        temperature=temperature,
+        axis_x=axis_x,
+        axis_y=axis_y,
+        num=num,
+    )
+
+
+def _kernel_signal(
+    wavelength: u.Quantity | na.AbstractScalar,
+    absorption: u.Quantity | na.AbstractScalar,
+    thickness_implant: u.Quantity | na.AbstractScalar,
+    thickness_substrate: u.Quantity | na.AbstractScalar,
+    diffusion: None | AbstractDiffusionModel,
+    width_pixel: (
+        None | u.Quantity | na.AbstractScalar | na.AbstractCartesian2dVectorArray
+    ),
+    cce_backsurface: u.Quantity | na.AbstractScalar,
+    temperature: u.Quantity | na.AbstractScalar,
+    axis_x: str,
+    axis_y: str,
+    num: None | int = None,
+) -> na.FunctionArray[na.Cartesian2dVectorArray, na.AbstractScalar]:
+    """
+    The body of :func:`kernel_signal`,
+    given the absorption coefficient per unit perpendicular depth.
+
+    Parameters
+    ----------
+    wavelength
+        The vacuum wavelength of the absorbed photons.
+    absorption
+        The absorption coefficient of the light-sensitive region,
+        per unit perpendicular depth.
+    thickness_implant
+        The thickness of the implant layer.
+    thickness_substrate
+        The thickness of the entire light-sensitive region of the device.
+    diffusion
+        A model of the lateral diffusion of charge in the sensor,
+        or :obj:`None` if charge does not diffuse.
+    width_pixel
+        The size of a single pixel on the sensor,
+        required if `diffusion` is given.
+    cce_backsurface
+        The differential charge collection efficiency on the back surface
+        of the sensor.
+    temperature
+        The temperature of the light-sensitive silicon layer.
+    axis_x
+        The name of the horizontal axis of the kernel.
+    axis_y
+        The name of the vertical axis of the kernel.
+    num
+        The number of pixels along each axis of the kernel,
+        or :obj:`None` for the default of :func:`kernel_signal`.
+    """
+    iqy = quantum_yield_ideal(
+        wavelength=wavelength,
+        temperature=temperature,
+    )
+
+    if not _spreads(diffusion, width_pixel):
+        num = 1 if num is None else _check_num(num)
+        inputs = _indices_kernel(num, axis_x, axis_y)
+        cce = charge_collection_efficiency(
+            absorption=absorption,
+            thickness_implant=thickness_implant,
+            cce_backsurface=cce_backsurface,
+        )
+        center = (inputs.x == 0) & (inputs.y == 0)
+        return na.FunctionArray(
+            inputs=inputs,
+            outputs=iqy * cce * center,
+        )
+
+    num = diffusion._num_kernel(num, thickness_substrate, width_pixel)
+
+    collection = _kernel_collection(
+        absorption=absorption,
+        thickness_implant=thickness_implant,
+        thickness_substrate=thickness_substrate,
+        diffusion=diffusion,
+        width_pixel=width_pixel,
+        cce_backsurface=cce_backsurface,
+        axis_x=axis_x,
+        axis_y=axis_y,
+        num=num,
+    )
+
+    return na.FunctionArray(
+        inputs=_indices_kernel(num, axis_x, axis_y),
+        outputs=iqy * collection,
+    )
+
+
+def _kernel_collection(
+    absorption: u.Quantity | na.AbstractScalar,
+    thickness_implant: u.Quantity | na.AbstractScalar,
+    thickness_substrate: u.Quantity | na.AbstractScalar,
+    diffusion: AbstractDiffusionModel,
+    width_pixel: u.Quantity | na.AbstractScalar | na.AbstractCartesian2dVectorArray,
+    cce_backsurface: u.Quantity | na.AbstractScalar,
+    axis_x: str,
+    axis_y: str,
+    num: int,
+) -> na.AbstractScalar:
+    """
+    The fraction of the electrons created by an absorbed photon which is
+    collected by the pixel it is absorbed in and by each of the pixels
+    around it: the kernel of :func:`kernel_signal` without the quantum yield.
+
+    It depends on the wavelength of the photon and on its angle of incidence
+    only through the absorption coefficient.
+
+    Parameters
+    ----------
+    absorption
+        The absorption coefficient of the light-sensitive region,
+        per unit perpendicular depth.
+    thickness_implant
+        The thickness of the implant layer.
+    thickness_substrate
+        The thickness of the entire light-sensitive region of the device.
+    diffusion
+        A model of the lateral diffusion of charge in the sensor.
+    width_pixel
+        The size of a single pixel on the sensor.
+    cce_backsurface
+        The differential charge collection efficiency on the back surface
+        of the sensor.
+    axis_x
+        The name of the horizontal axis of the kernel.
+    axis_y
+        The name of the vertical axis of the kernel.
+    num
+        The number of pixels along each axis of the kernel.
+    """
+
+    def integrand(depth: u.Quantity | na.AbstractScalar) -> na.AbstractScalar:
+        eta = _cce_differential(
+            depth=depth,
+            absorption=absorption,
+            thickness_implant=thickness_implant,
+            cce_backsurface=cce_backsurface,
+        )
+        kernel = diffusion.kernel(
+            depth=depth,
+            thickness_substrate=thickness_substrate,
+            width_pixel=width_pixel,
+            axis_x=axis_x,
+            axis_y=axis_y,
+            num=num,
+        )
+        return eta * kernel.outputs
+
+    # The integrand has a kink where the implant ends and the differential
+    # CCE saturates, so the average is split there, as in `vmr_signal`.
+    return diffusion.average_depth(
+        function=integrand,
+        absorption=absorption,
+        thickness_substrate=thickness_substrate,
+        depth_break=thickness_implant,
+    )
+
+
+def _cce_differential(
+    depth: u.Quantity | na.AbstractScalar,
+    absorption: u.Quantity | na.AbstractScalar,
+    thickness_implant: u.Quantity | na.AbstractScalar,
+    cce_backsurface: u.Quantity | na.AbstractScalar,
+) -> na.AbstractScalar:
+    """
+    The differential charge collection efficiency,
+    the fraction of the electrons created at a given depth which survive the
+    implant layer, as in :func:`charge_collection_efficiency`,
+    written in terms of optical depths as in :func:`vmr_signal`.
+
+    Parameters
+    ----------
+    depth
+        The distance from the back surface of the sensor at which the
+        electrons were created.
+    absorption
+        The absorption coefficient of the light-sensitive region,
+        per unit perpendicular depth.
+    thickness_implant
+        The thickness of the implant layer.
+    cce_backsurface
+        The differential charge collection efficiency on the back surface
+        of the sensor.
+    """
+    n0 = cce_backsurface
+    az = (absorption * depth).to(u.dimensionless_unscaled).value
+    aW = (absorption * thickness_implant).to(u.dimensionless_unscaled).value
+    return np.minimum(n0 + (1 - n0) * az / aW, 1)
+
+
+_optical_depth_gain_min = 1e-7
+"""
+The smallest optical depth of the light-sensitive region at which
+:func:`_gain` evaluates the average over depth of the differential charge
+collection efficiency, and :func:`_spread` the kernel which sums to it.
+"""
+
+
+def _gain(
+    wavelength: u.Quantity | na.AbstractScalar,
+    absorption: u.Quantity | na.AbstractScalar,
+    thickness_implant: u.Quantity | na.AbstractScalar,
+    thickness_substrate: u.Quantity | na.AbstractScalar,
+    diffusion: None | AbstractDiffusionModel,
+    width_pixel: (
+        None | u.Quantity | na.AbstractScalar | na.AbstractCartesian2dVectorArray
+    ),
+    cce_backsurface: u.Quantity | na.AbstractScalar,
+    temperature: u.Quantity | na.AbstractScalar,
+) -> na.AbstractScalar:
+    r"""
+    The expected number of electrons measured per absorbed photon,
+    the sum of the kernel of :func:`kernel_signal`.
+
+    If charge does not diffuse between pixels, this is the quantum yield
+    times the result of :func:`charge_collection_efficiency`,
+    which is for a light-sensitive region of unlimited thickness.
+
+    If it does, the differential charge collection efficiency of that
+    function, :math:`\eta(z)`, is averaged over the depths at which photons
+    are absorbed within the light-sensitive region instead, as the kernel is:
+
+    .. math::
+
+        \bar{\eta} = 1 - (1 - \eta_0) \frac{
+            1 - e^{-x} - \left[ 1 - (1 + x) e^{-x} \right] / \alpha W
+        }{
+            1 - e^{-\alpha T}
+        },
+        \qquad x = \alpha \min(W, T),
+
+    where :math:`\alpha` is the absorption coefficient,
+    :math:`W` is the thickness of the implant,
+    :math:`T` is the thickness of the light-sensitive region,
+    and :math:`\eta_0` is the differential charge collection efficiency on
+    the back surface.
+
+    This expression loses precision as the optical depth :math:`\alpha T`
+    vanishes, where the average has all but reached its limit for photons
+    absorbed uniformly in depth, which it differs from by less than a quarter
+    of the optical depth.
+    So it is evaluated at an optical depth of no less than
+    :obj:`_optical_depth_gain_min`.
+
+    A sensor without an implant, :math:`W = 0`, collects all of the charge.
+
+    Parameters
+    ----------
+    wavelength
+        The vacuum wavelength of the absorbed photons.
+    absorption
+        The absorption coefficient of the light-sensitive region,
+        per unit perpendicular depth.
+    thickness_implant
+        The thickness of the implant layer.
+    thickness_substrate
+        The thickness of the entire light-sensitive region of the device.
+    diffusion
+        A model of the lateral diffusion of charge in the sensor,
+        or :obj:`None` if charge does not diffuse.
+    width_pixel
+        The size of a single pixel on the sensor,
+        or :obj:`None` if the sensor is not resolved into pixels.
+    cce_backsurface
+        The differential charge collection efficiency on the back surface
+        of the sensor.
+    temperature
+        The temperature of the light-sensitive silicon layer.
+    """
+    iqy = quantum_yield_ideal(
+        wavelength=wavelength,
+        temperature=temperature,
+    )
+
+    if not _spreads(diffusion, width_pixel):
+        cce = charge_collection_efficiency(
+            absorption=absorption,
+            thickness_implant=thickness_implant,
+            cce_backsurface=cce_backsurface,
+        )
+        return iqy * cce
+
+    absorption = np.maximum(
+        absorption,
+        _optical_depth_gain_min / thickness_substrate,
+    )
+    depth = np.minimum(thickness_implant, thickness_substrate)
+    x = (absorption * depth).to(u.dimensionless_unscaled).value
+    aW = (absorption * thickness_implant).to(u.dimensionless_unscaled).value
+    aT = (absorption * thickness_substrate).to(u.dimensionless_unscaled).value
+
+    # without an implant the term in brackets is zero, as is `x`
+    lost = (np.expm1(-x) + x * np.exp(-x)) / np.where(aW > 0, aW, 1)
+    lost = (1 - cce_backsurface) * (lost - np.expm1(-x)) / -np.expm1(-aT)
+
+    return iqy * (1 - lost)
+
+
+_num_interpolation_kernel = 9
+"""
+The number of evenly spaced nodes the kernel of :func:`_kernel_collection` is
+first interpolated between when the absorption coefficient varies from pixel
+to pixel, see :func:`_interpolate_kernel`.
+"""
+
+_num_interpolation_kernel_max = 2**13 + 1
+"""The most nodes that :func:`_interpolate_kernel` interpolates between."""
+
+_tolerance_interpolation_kernel = 1e-6
+"""
+The largest error of the interpolated kernel of :func:`_kernel_collection`,
+relative to the largest value of the kernel, see :func:`_interpolate_kernel`.
+"""
+
+_size_kernel_max = 2**17
+"""
+The most elements of the kernel of :func:`_kernel_collection` that
+:func:`_interpolate_kernel` evaluates at once after its first evaluation,
+unless a single node has more.
+The average over depth holds each of them at every one of its nodes.
+"""
+
+
+def _interpolate_kernel(
+    kernel: Callable[[na.AbstractScalar], na.AbstractScalar],
+    axis_kernel: tuple[str, str],
+) -> na.AbstractScalar:
+    """
+    A kernel at nodes evenly spaced along :obj:`_axis_interpolation`,
+    close enough together that interpolating linearly between them gives the
+    kernel to within :obj:`_tolerance_interpolation_kernel` of its largest
+    value.
+
+    Interpolating linearly between nodes is off by at most an eighth of the
+    second difference of the values at the nodes,
+    so the kernel is first evaluated at :obj:`_num_interpolation_kernel`
+    nodes, and while that estimate of the error is above the tolerance for
+    any element, it is evaluated again at more nodes.
+    The estimate falls as the square of the spacing of the nodes,
+    so the number of intervals between the nodes is multiplied by the square
+    root of the estimate relative to the tolerance, and by a tenth more,
+    which usually leaves a single further evaluation.
+    The table never has more than :obj:`_num_interpolation_kernel_max` nodes.
+
+    Every element of the kernel has the same nodes,
+    so the further evaluations are made a few nodes at a time,
+    of no more than :obj:`_size_kernel_max` elements together.
+    An element which is not finite, such as one of a kernel for an absorption
+    coefficient which is not a number, does not count toward the estimate.
+
+    Parameters
+    ----------
+    kernel
+        A function which evaluates the kernel at the given fractions of the
+        way from the first node, at zero, to the last, at one.
+        The fractions vary along :obj:`_axis_interpolation`.
+    axis_kernel
+        The two logical axes of the kernel.
+    """
+    axis = _axis_interpolation
+    num = step = _num_interpolation_kernel
+
+    while True:
+        fraction = na.linspace(0, 1, axis=axis, num=num)
+        table = na.concatenate(
+            [
+                kernel(fraction[{axis: slice(start, start + step)}])
+                for start in range(0, num, step)
+            ],
+            axis=axis,
+        )
+
+        bend = table[{axis: slice(2, None)}] + table[{axis: slice(None, -2)}]
+        bend = np.abs(bend - 2 * table[{axis: slice(1, -1)}])
+
+        # the largest value of the kernel of each element
+        peak = np.abs(table).max((axis,) + axis_kernel)
+
+        error = bend / (8 * _tolerance_interpolation_kernel * peak)
+        error = np.where(np.isfinite(error), error, 0)
+        error = max(
+            float(na.as_named_array(function(error)).max().ndarray)
+            for function in (na.nominal, optika._util._distribution)
+        )
+
+        if error <= 1 or num >= _num_interpolation_kernel_max:
+            return table
+
+        size_node = optika._util._distribution(table).size // num
+        step = max(1, _size_kernel_max // size_node)
+
+        num = math.ceil(1.1 * (num - 1) * math.sqrt(error)) + 1
+        num = min(num, _num_interpolation_kernel_max)
+
+
+def _spread(
+    values: na.AbstractScalar,
+    wavelength: u.Quantity | na.AbstractScalar,
+    absorption: u.Quantity | na.AbstractScalar,
+    thickness_implant: u.Quantity | na.AbstractScalar,
+    thickness_substrate: u.Quantity | na.AbstractScalar,
+    diffusion: None | AbstractDiffusionModel,
+    width_pixel: (
+        None | u.Quantity | na.AbstractScalar | na.AbstractCartesian2dVectorArray
+    ),
+    cce_backsurface: u.Quantity | na.AbstractScalar,
+    temperature: u.Quantity | na.AbstractScalar,
+    axis_xy: None | tuple[str, str],
+    wrap: bool,
+    transpose: bool,
+) -> na.AbstractScalar:
+    """
+    The expected electrons measured in each pixel of a grid,
+    given the photons absorbed in each pixel, or the transpose of this map.
+
+    If charge does not diffuse between pixels, each pixel keeps the electrons
+    of its own photons, and the map multiplies each value by the result of
+    :func:`_gain`, as its transpose does.
+
+    Otherwise the electrons of each photon are spread with the kernel of
+    :func:`kernel_signal`, which is the quantum yield of the photon times the
+    kernel of :func:`_kernel_collection` for its absorption coefficient.
+    So the quantum yield multiplies the photons in each pixel,
+    and the kernel of each pixel is the one for the absorption coefficient of
+    the photons absorbed in it.
+    Computing a kernel for every pixel would cost as much as the number of
+    pixels in the kernel times the number of nodes of the average over depth,
+    so if the absorption coefficient varies along the axes of the pixel grid,
+    as it does when the angle of incidence or the wavelength varies across the
+    sensor,
+    the kernel is instead computed at nodes evenly spaced in the logarithm of
+    the absorption coefficient, placed by :func:`_interpolate_kernel`,
+    and interpolated linearly in that logarithm for each pixel.
+
+    The kernel is evaluated at an optical depth of the light-sensitive region
+    of no less than :obj:`_optical_depth_gain_min`, as :func:`_gain` is,
+    where it has all but reached its limit for photons absorbed uniformly in
+    depth, so that a pixel which absorbs nothing does not stretch the nodes
+    over absorption coefficients at which the kernel no longer changes.
+    A pixel whose absorption coefficient is not finite, such as one whose
+    angle of incidence is not a number, has no kernel:
+    the electrons it spreads over the pixels around it are not a number,
+    as is what the transpose collects in it,
+    and it takes no part in placing the nodes.
+
+    Values which lack an axis of the pixel grid, as the absorption coefficient
+    does, are the same in every pixel along it, without end.
+    Each pixel then receives from the pixels around it along that axis what it
+    loses to them, so the kernel is summed along that axis,
+    no charge is lost past an edge along it,
+    and the result lacks the axis too.
+
+    Parameters
+    ----------
+    values
+        The photons absorbed in each pixel, or, for the transpose,
+        the electrons measured in each pixel.
+    wavelength
+        The vacuum wavelength of the absorbed photons.
+    absorption
+        The absorption coefficient of the light-sensitive region,
+        per unit perpendicular depth.
+    thickness_implant
+        The thickness of the implant layer.
+    thickness_substrate
+        The thickness of the entire light-sensitive region of the device.
+    diffusion
+        A model of the lateral diffusion of charge in the sensor,
+        or :obj:`None` if charge does not diffuse.
+    width_pixel
+        The size of a single pixel on the sensor,
+        or :obj:`None` if the sensor is not resolved into pixels.
+    cce_backsurface
+        The differential charge collection efficiency on the back surface
+        of the sensor.
+    temperature
+        The temperature of the light-sensitive silicon layer.
+    axis_xy
+        The two logical axes of the pixel grid, required if charge diffuses
+        between pixels.
+        The thicknesses, the model of diffusion, the size of a pixel, and
+        the charge collection efficiency on the back surface must not vary
+        along them.
+    wrap
+        If :obj:`False`, the charge which diffuses past the edge of the grid
+        is lost.
+        If :obj:`True`, the grid is periodic, and it re-enters the opposite
+        edge.
+    transpose
+        Whether to apply the transpose of the map instead.
+    """
+    sensor = dict(
+        thickness_implant=thickness_implant,
+        thickness_substrate=thickness_substrate,
+        diffusion=diffusion,
+        width_pixel=width_pixel,
+        cce_backsurface=cce_backsurface,
+    )
+
+    shape = na.broadcast_shapes(na.shape(values), na.shape(absorption))
+
+    if not _spreads(diffusion, width_pixel) or 0 in shape.values():
+        # each pixel keeps its own electrons, or there are none to spread,
+        # as in an exposure without a wavelength bin
+        gain = _gain(
+            wavelength=wavelength,
+            absorption=absorption,
+            temperature=temperature,
+            **sensor,
+        )
+        return gain * values
+
+    if axis_xy is None:
+        raise ValueError("`axis_xy` must be given with `diffusion`.")
+
+    for name, value in sensor.items():
+        if set(axis_xy) & set(optika.shape(value)):
+            raise ValueError(
+                f"`{name}` must not vary along the axes of the pixel grid, "
+                f"{axis_xy}, got {optika.shape(value)}."
+            )
+
+    # the values are the same in every pixel along an axis of the grid which
+    # nothing varies along, and vary along the others as the grid does
+    axis_uniform = tuple(axis for axis in axis_xy if axis not in shape)
+    shape_values = na.shape(values)
+    shape_grid = {axis: shape.get(axis, 1) for axis in axis_xy}
+    if any(shape_values.get(axis) != shape_grid[axis] for axis in axis_xy):
+        values = na.broadcast_to(values, shape_values | shape_grid)
+
+    axis_kernel = ("_kernel_x", "_kernel_y")
+    num = diffusion._num_kernel(None, thickness_substrate, width_pixel)
+
+    def kernel(absorption: u.Quantity | na.AbstractScalar) -> na.AbstractScalar:
+        """The kernel of :func:`_kernel_collection` for an absorption coefficient."""
+        return _kernel_collection(
+            absorption=absorption,
+            axis_x=axis_kernel[0],
+            axis_y=axis_kernel[1],
+            num=num,
+            **sensor,
+        )
+
+    absorption = np.maximum(
+        absorption,
+        _optical_depth_gain_min / thickness_substrate,
+    )
+    axis = tuple(a for a in axis_xy if a in na.shape(absorption))
+
+    if not axis:
+        table = kernel(absorption)
+        position = None
+    else:
+        position = np.log(absorption.value)
+        lower = position.min(axis)
+        upper = position.max(axis)
+
+        finite = np.isfinite(lower + upper)
+        if not all(
+            np.all(function(finite))
+            for function in (na.nominal, optika._util._distribution)
+        ):
+            # the nodes span the coefficients which are finite,
+            # and a grid without one has no nodes
+            finite = np.isfinite(position)
+            position = np.where(finite, position, np.nan)
+            lower = np.where(finite, position, np.inf).min(axis)
+            upper = np.where(finite, position, -np.inf).max(axis)
+            lower = np.where(lower <= upper, lower, np.nan)
+
+        width = upper - lower
+
+        def kernel_fraction(fraction: na.AbstractScalar) -> na.AbstractScalar:
+            """
+            The kernel a fraction of the way from the smallest logarithm of
+            the absorption coefficient to the largest.
+            """
+            return kernel(np.exp(lower + width * fraction) * absorption.unit)
+
+        table = _interpolate_kernel(kernel_fraction, axis_kernel)
+        position = (position - lower) / np.where(width > 0, width, 1)
+
+    for axis_grid, axis_offset in zip(axis_xy, axis_kernel):
+        if axis_grid in axis_uniform:
+            # each pixel receives what the pixels around it along this axis lose
+            table = np.sum(table, axis=axis_offset, keepdims=True)
+
+    iqy = quantum_yield_ideal(
+        wavelength=wavelength,
+        temperature=temperature,
+    )
+
+    result = _blur(
+        values=values if transpose else iqy * values,
+        kernel=table,
+        axis_xy=axis_xy,
+        axis_kernel=axis_kernel,
+        wrap=wrap,
+        transpose=transpose,
+        position=position,
+    )
+    if axis_uniform:
+        result = result[{axis: 0 for axis in axis_uniform}]
+
+    return iqy * result if transpose else result
+
+
 @dataclasses.dataclass(eq=False, repr=False)
 class AbstractSensorMaterial(
     optika.materials.AbstractMaterial,
@@ -1726,6 +2626,13 @@ class AbstractSensorMaterial(
             along which charge diffuses.
             Required with `width_pixel` if the material has a model of charge
             diffusion, unless the pixels have zero width.
+            Photons which lack one of these axes, as `wavelength` and
+            `direction` do, are the same in every pixel along it, without end,
+            so no charge is lost past an edge along it,
+            and the result lacks the axis too.
+            Noise cannot be added to them if charge diffuses between pixels,
+            since the noise of each pixel is drawn together with that of the
+            pixels around it.
         noise
             Whether to add noise to the result.
         wrap
@@ -1792,20 +2699,77 @@ class AbstractSensorMaterial(
         """
 
     @abc.abstractmethod
-    def photons_absorbed(
+    def kernel(
+        self,
+        wavelength: u.Quantity | na.AbstractScalar,
+        axis_x: str,
+        axis_y: str,
+        direction: float | na.AbstractScalar = 1,
+        width_pixel: (
+            None | u.Quantity | na.AbstractScalar | na.AbstractCartesian2dVectorArray
+        ) = None,
+        num: None | int = None,
+    ) -> na.FunctionArray[na.Cartesian2dVectorArray, na.AbstractScalar]:
+        """
+        The expected number of electrons measured in the pixel a photon is
+        absorbed in and in each of the pixels around it, per absorbed photon,
+        using :func:`kernel_signal`.
+
+        This is the kernel :meth:`signal` spreads the photons absorbed in
+        each pixel with if `noise` is :obj:`False`.
+
+        Parameters
+        ----------
+        wavelength
+            The vacuum wavelength of the absorbed photons.
+        axis_x
+            The name of the horizontal axis of the kernel.
+        axis_y
+            The name of the vertical axis of the kernel.
+        direction
+            The cosine of the refracted angle inside the light-sensitive region,
+            as produced by :meth:`direction_refracted`.
+        width_pixel
+            The physical size of each pixel.
+            If given, charge diffuses over the pixel grid according to the
+            model of charge diffusion of the material, if it has one,
+            as in :meth:`signal`.
+            If :obj:`None` (the default), the sensor is not resolved into
+            pixels and charge does not diffuse.
+        num
+            The number of pixels along each axis of the kernel,
+            which must be odd so that the kernel is centered on the pixel the
+            photon was absorbed in.
+            If :obj:`None` (the default), the kernel is made just large enough
+            to leave out no more than one part in a million of the charge,
+            or is a single pixel if charge does not diffuse,
+            and a :class:`ValueError` is raised if that takes more than 101
+            pixels, which usually means that a width is in the wrong unit.
+        """
+
+    @abc.abstractmethod
+    def signal_transposed(
         self,
         electrons: u.Quantity | na.AbstractScalar,
         wavelength: u.Quantity | na.AbstractScalar,
         direction: float | na.AbstractScalar = 1,
+        width_pixel: (
+            None | u.Quantity | na.AbstractScalar | na.AbstractCartesian2dVectorArray
+        ) = None,
+        axis_xy: None | tuple[str, str] = None,
+        wrap: bool = False,
     ) -> na.AbstractScalar:
         """
-        Given the number of electrons measured by the sensor, compute the
-        expected number of photons *absorbed* by the light-sensitive region.
+        The transpose of :meth:`signal` without noise,
+        which is a linear map from the photons absorbed in each pixel to the
+        electrons measured in each pixel.
 
-        This is the inverse of :meth:`signal`: it divides out only the quantum
-        yield and the charge collection efficiency, not the absorbance. The
-        absorbance is deliberately excluded because it is usually accounted for
-        elsewhere (for example in the effective area of the optical system).
+        The transpose maps the electrons measured in each pixel to a value in
+        each pixel the photons could have been absorbed in,
+        collecting the electrons with the :meth:`kernel` of that pixel.
+        It is the exact adjoint of :meth:`signal`, so it gives the gradient of
+        a function of the measured electrons with respect to the photons,
+        but it does not invert :meth:`signal`; see :meth:`backproject`.
 
         Parameters
         ----------
@@ -1816,6 +2780,68 @@ class AbstractSensorMaterial(
         direction
             The cosine of the refracted angle inside the light-sensitive region,
             as produced by :meth:`direction_refracted`.
+        width_pixel
+            The physical size of each pixel, as passed to :meth:`signal`.
+        axis_xy
+            The two logical axes corresponding to the pixel grid of the sensor,
+            as passed to :meth:`signal`.
+        wrap
+            Controls how diffused charge is treated at the edges of the pixel
+            grid, as passed to :meth:`signal`.
+        """
+
+    @abc.abstractmethod
+    def backproject(
+        self,
+        electrons: u.Quantity | na.AbstractScalar,
+        wavelength: u.Quantity | na.AbstractScalar,
+        direction: float | na.AbstractScalar = 1,
+        width_pixel: (
+            None | u.Quantity | na.AbstractScalar | na.AbstractCartesian2dVectorArray
+        ) = None,
+        axis_xy: None | tuple[str, str] = None,
+        wrap: bool = False,
+    ) -> na.AbstractScalar:
+        r"""
+        Map the electrons measured in each pixel back onto the photons
+        absorbed in each pixel by the light-sensitive region.
+
+        This is :meth:`signal_transposed` divided by the square of the gain,
+        :math:`g`, the expected number of electrons measured per absorbed
+        photon, which is the sum of the :meth:`kernel`,
+
+        .. math::
+
+            p_j = \frac{1}{g_j^2} \sum_k K_k(j) \, e_{j + k}.
+
+        Without diffusion this is the inverse of :meth:`signal`,
+        :math:`p_j = e_j / g_j`,
+        and with it, it is the backprojection that spreads each measured
+        electron back over the pixels it could have come from,
+        in proportion to how likely it is to have come from each,
+        so that an image which varies slowly across the kernel is mapped to
+        the photons that produced it.
+
+        The absorbance is not divided out, since it is usually accounted for
+        elsewhere, for example in the effective area of an optical system.
+
+        Parameters
+        ----------
+        electrons
+            The number of electrons measured by each pixel.
+        wavelength
+            The vacuum wavelength of the absorbed photons.
+        direction
+            The cosine of the refracted angle inside the light-sensitive region,
+            as produced by :meth:`direction_refracted`.
+        width_pixel
+            The physical size of each pixel, as passed to :meth:`signal`.
+        axis_xy
+            The two logical axes corresponding to the pixel grid of the sensor,
+            as passed to :meth:`signal`.
+        wrap
+            Controls how diffused charge is treated at the edges of the pixel
+            grid, as passed to :meth:`signal`.
         """
 
     @abc.abstractmethod
@@ -1910,11 +2936,50 @@ class IdealSensorMaterial(
     ) -> na.AbstractScalar:
         return electrons * u.photon / u.electron
 
-    def photons_absorbed(
+    def kernel(
+        self,
+        wavelength: u.Quantity | na.AbstractScalar,
+        axis_x: str,
+        axis_y: str,
+        direction: float | na.AbstractScalar = 1,
+        width_pixel: (
+            None | u.Quantity | na.AbstractScalar | na.AbstractCartesian2dVectorArray
+        ) = None,
+        num: None | int = None,
+    ) -> na.FunctionArray[na.Cartesian2dVectorArray, na.AbstractScalar]:
+        # an ideal sensor measures one electron for every photon, in the pixel
+        # it was absorbed in
+        num = 1 if num is None else _check_num(num)
+        inputs = _indices_kernel(num, axis_x, axis_y)
+        center = (inputs.x == 0) & (inputs.y == 0)
+        return na.FunctionArray(
+            inputs=inputs,
+            outputs=center * u.electron / u.photon,
+        )
+
+    def signal_transposed(
         self,
         electrons: u.Quantity | na.AbstractScalar,
         wavelength: u.Quantity | na.AbstractScalar,
         direction: float | na.AbstractScalar = 1,
+        width_pixel: (
+            None | u.Quantity | na.AbstractScalar | na.AbstractCartesian2dVectorArray
+        ) = None,
+        axis_xy: None | tuple[str, str] = None,
+        wrap: bool = False,
+    ) -> na.AbstractScalar:
+        return electrons * u.electron / u.photon
+
+    def backproject(
+        self,
+        electrons: u.Quantity | na.AbstractScalar,
+        wavelength: u.Quantity | na.AbstractScalar,
+        direction: float | na.AbstractScalar = 1,
+        width_pixel: (
+            None | u.Quantity | na.AbstractScalar | na.AbstractCartesian2dVectorArray
+        ) = None,
+        axis_xy: None | tuple[str, str] = None,
+        wrap: bool = False,
     ) -> na.AbstractScalar:
         return electrons * u.photon / u.electron
 
@@ -2418,33 +3483,23 @@ class AbstractBackIlluminatedSiliconSensorMaterial(
             c = astropy.constants.c
             photons = photons / (h * c / wavelength) * u.photon
 
+        photons = photons.to(u.ph)
+        arguments = self._arguments(wavelength, direction, width_pixel)
+
         if noise:
-            method = "monte-carlo"
-        else:
-            method = "expected"
+            return electrons_measured(
+                photons_absorbed=na.random.poisson(photons).astype(int),
+                axis_xy=axis_xy,
+                wrap=wrap,
+                **arguments,
+            )
 
-        # `direction` is the cosine of the refracted angle *inside* the substrate
-        # (computed by the sensor's `collect` method), so use equal ambient and
-        # substrate indices to make the Snell refraction inside `signal` a no-op
-        # while still computing the effective absorption with the correct index.
-        n_substrate = self._chemical.n(wavelength)
-
-        return signal(
-            photons_expected=photons,
-            wavelength=wavelength,
-            direction=direction,
-            n=n_substrate,
-            n_substrate=n_substrate,
-            absorbance=1,
-            thickness_implant=self.thickness_implant,
-            thickness_substrate=self.thickness_substrate,
-            diffusion=self.diffusion if width_pixel is not None else None,
-            width_pixel=width_pixel,
-            cce_backsurface=self.cce_backsurface,
-            temperature=self.temperature,
-            method=method,
+        return _spread(
+            values=photons,
             axis_xy=axis_xy,
             wrap=wrap,
+            transpose=False,
+            **arguments,
         )
 
     def photons_incident(
@@ -2482,36 +3537,117 @@ class AbstractBackIlluminatedSiliconSensorMaterial(
 
         return electrons / qe
 
-    def photons_absorbed(
+    def kernel(
+        self,
+        wavelength: u.Quantity | na.AbstractScalar,
+        axis_x: str,
+        axis_y: str,
+        direction: float | na.AbstractScalar = 1,
+        width_pixel: (
+            None | u.Quantity | na.AbstractScalar | na.AbstractCartesian2dVectorArray
+        ) = None,
+        num: None | int = None,
+    ) -> na.FunctionArray[na.Cartesian2dVectorArray, na.AbstractScalar]:
+        return _kernel_signal(
+            axis_x=axis_x,
+            axis_y=axis_y,
+            num=num,
+            **self._arguments(wavelength, direction, width_pixel),
+        )
+
+    def _arguments(
+        self,
+        wavelength: u.Quantity | na.AbstractScalar,
+        direction: float | na.AbstractScalar,
+        width_pixel: (
+            None | u.Quantity | na.AbstractScalar | na.AbstractCartesian2dVectorArray
+        ),
+    ) -> dict[str, Any]:
+        """
+        The arguments which describe this material to the functions of this
+        module that are given the absorption coefficient,
+        such as :func:`_kernel_signal`.
+
+        The absorption coefficient follows from the cosine of the refracted
+        angle inside the light-sensitive region as it is,
+        so nothing is refracted again.
+
+        Parameters
+        ----------
+        wavelength
+            The vacuum wavelength of the absorbed photons.
+        direction
+            The cosine of the refracted angle inside the light-sensitive region.
+        width_pixel
+            The physical size of each pixel,
+            or :obj:`None` if the sensor is not resolved into pixels,
+            in which case charge does not diffuse.
+        """
+        diffusion = self.diffusion if width_pixel is not None else None
+        _check_diffusion(diffusion, self.thickness_substrate, width_pixel)
+
+        return dict(
+            wavelength=wavelength,
+            absorption=absorption_effective(
+                wavelength=wavelength,
+                n_substrate=self._chemical.n(wavelength),
+                direction_substrate=direction,
+            ),
+            thickness_implant=self.thickness_implant,
+            thickness_substrate=self.thickness_substrate,
+            diffusion=diffusion,
+            width_pixel=width_pixel,
+            cce_backsurface=self.cce_backsurface,
+            temperature=self.temperature,
+        )
+
+    def signal_transposed(
         self,
         electrons: u.Quantity | na.AbstractScalar,
         wavelength: u.Quantity | na.AbstractScalar,
         direction: float | na.AbstractScalar = 1,
+        width_pixel: (
+            None | u.Quantity | na.AbstractScalar | na.AbstractCartesian2dVectorArray
+        ) = None,
+        axis_xy: None | tuple[str, str] = None,
+        wrap: bool = False,
     ) -> na.AbstractScalar:
-        # `direction` is the cosine of the refracted angle *inside* the
-        # substrate (as passed to `signal`), so compute the substrate
-        # absorption directly from it and divide out only the quantum yield and
-        # charge collection efficiency, matching `signal` at ``absorbance=1``.
-        n_substrate = self._chemical.n(wavelength)
-
-        absorption = absorption_effective(
-            wavelength=wavelength,
-            n_substrate=n_substrate,
-            direction_substrate=direction,
+        return _spread(
+            values=electrons,
+            axis_xy=axis_xy,
+            wrap=wrap,
+            transpose=True,
+            **self._arguments(wavelength, direction, width_pixel),
         )
 
-        iqy = quantum_yield_ideal(
-            wavelength=wavelength,
-            temperature=self.temperature,
+    def backproject(
+        self,
+        electrons: u.Quantity | na.AbstractScalar,
+        wavelength: u.Quantity | na.AbstractScalar,
+        direction: float | na.AbstractScalar = 1,
+        width_pixel: (
+            None | u.Quantity | na.AbstractScalar | na.AbstractCartesian2dVectorArray
+        ) = None,
+        axis_xy: None | tuple[str, str] = None,
+        wrap: bool = False,
+    ) -> na.AbstractScalar:
+        arguments = self._arguments(wavelength, direction, width_pixel)
+        gain = _gain(**arguments)
+
+        if not _spreads(arguments["diffusion"], width_pixel):
+            # each pixel keeps its own electrons, so the transpose multiplies
+            # them by the gain, which leaves one division
+            return electrons / gain
+
+        transposed = _spread(
+            values=electrons,
+            axis_xy=axis_xy,
+            wrap=wrap,
+            transpose=True,
+            **arguments,
         )
 
-        cce = charge_collection_efficiency(
-            absorption=absorption,
-            thickness_implant=self.thickness_implant,
-            cce_backsurface=self.cce_backsurface,
-        )
-
-        return electrons / (iqy * cce)
+        return transposed / np.square(gain)
 
     def uncertainty(
         self,
@@ -2522,25 +3658,8 @@ class AbstractBackIlluminatedSiliconSensorMaterial(
             None | u.Quantity | na.AbstractScalar | na.AbstractCartesian2dVectorArray
         ) = None,
     ) -> na.AbstractScalar:
-        # `direction` is the cosine of the refracted angle *inside* the
-        # substrate (as passed to `signal`); pass ``n == n_substrate`` so
-        # `vmr_signal` uses it directly as the substrate direction. The
-        # variance-to-mean ratio then gives the variance per measured electron.
-        n_substrate = self._chemical.n(wavelength)
-
-        vmr = vmr_signal(
-            wavelength=wavelength,
-            direction=direction,
-            n=n_substrate,
-            n_substrate=n_substrate,
-            thickness_implant=self.thickness_implant,
-            thickness_substrate=self.thickness_substrate,
-            diffusion=self.diffusion if width_pixel is not None else None,
-            width_pixel=width_pixel,
-            cce_backsurface=self.cce_backsurface,
-            temperature=self.temperature,
-        )
-
+        # the variance-to-mean ratio gives the variance per measured electron
+        vmr = _vmr_signal(**self._arguments(wavelength, direction, width_pixel))
         return np.sqrt(vmr * electrons)
 
     def efficiency(
