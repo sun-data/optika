@@ -1,5 +1,6 @@
 import abc
 import dataclasses
+import numpy as np
 import named_arrays as na
 import optika
 
@@ -84,7 +85,7 @@ class InterpolatedEffectiveAreaModel(
     """
 
     wavelength: na.AbstractScalar = dataclasses.MISSING
-    """The wavelength of each calibration point."""
+    """The wavelength of each calibration point, in any order."""
 
     area: na.AbstractScalar = dataclasses.MISSING
     """The measured effective area at each calibration point."""
@@ -104,9 +105,15 @@ class InterpolatedEffectiveAreaModel(
         self,
         wavelength: na.AbstractScalar,
     ) -> na.AbstractScalar:
+        axis = self.axis_wavelength
+
+        # The interpolation needs increasing wavelengths and does not check
+        # for them, returning the wrong areas if they are in any other order.
+        index = np.argsort(self.wavelength, axis=axis, kind="stable")
+
         return na.interp(
             wavelength,
-            self.wavelength,
-            self.area,
-            axis=self.axis_wavelength,
+            self.wavelength[index],
+            self.area[index],
+            axis=axis,
         )
