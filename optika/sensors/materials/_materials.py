@@ -2108,7 +2108,6 @@ def _kernel_collection(
     def integrand(depth: u.Quantity | na.AbstractScalar) -> na.AbstractScalar:
         eta = _cce_differential(
             depth=depth,
-            absorption=absorption,
             thickness_implant=thickness_implant,
             cce_backsurface=cce_backsurface,
         )
@@ -2129,6 +2128,75 @@ def _kernel_collection(
         absorption=absorption,
         thickness_substrate=thickness_substrate,
         depth_break=thickness_implant,
+    )
+
+
+def _mtf_signal(
+    frequency: na.AbstractCartesian2dVectorArray,
+    absorption: u.Quantity | na.AbstractScalar,
+    thickness_implant: u.Quantity | na.AbstractScalar,
+    thickness_substrate: u.Quantity | na.AbstractScalar,
+    diffusion: None | AbstractDiffusionModel,
+    cce_backsurface: u.Quantity | na.AbstractScalar,
+) -> na.AbstractScalar:
+    r"""
+    The modulation transfer function of the kernel of :func:`kernel_signal`
+    before the pixels integrate it.
+
+    The kernel of the signal weights the charge cloud created at each depth
+    :math:`z` by the fraction :math:`\eta(z)` of it which survives the
+    implant layer, so its transform, normalized to one at zero frequency, is
+
+    .. math::
+
+        \frac{\left\langle \eta(z) \, M(z, f) \right\rangle}
+        {\left\langle \eta(z) \right\rangle},
+
+    where :math:`M(z, f)` is the
+    :meth:`~optika.sensors.diffusion.AbstractDiffusionModel.mtf`
+    of `diffusion` at that depth, and the averages are split where the
+    implant ends, as in :func:`kernel_signal`.
+
+    Parameters
+    ----------
+    frequency
+        The spatial frequencies along each axis, in cycles per unit length.
+    absorption
+        The absorption coefficient of the light-sensitive region,
+        per unit perpendicular depth.
+    thickness_implant
+        The thickness of the implant layer.
+    thickness_substrate
+        The thickness of the entire light-sensitive region of the device.
+    diffusion
+        A model of the lateral diffusion of charge in the sensor,
+        or :obj:`None` if charge does not diffuse.
+    cce_backsurface
+        The differential charge collection efficiency on the back surface
+        of the sensor.
+    """
+    if diffusion is None:
+        shape = na.shape_broadcasted(frequency, absorption)
+        return na.broadcast_to(na.ScalarArray(1.0), shape)
+
+    def eta(depth: u.Quantity | na.AbstractScalar) -> na.AbstractScalar:
+        return _cce_differential(
+            depth=depth,
+            thickness_implant=thickness_implant,
+            cce_backsurface=cce_backsurface,
+        )
+
+    def integrand(depth: u.Quantity | na.AbstractScalar) -> na.AbstractScalar:
+        mtf = diffusion.mtf(depth, thickness_substrate, frequency)
+        return eta(depth) * mtf
+
+    kwargs = dict(
+        absorption=absorption,
+        thickness_substrate=thickness_substrate,
+        depth_break=thickness_implant,
+    )
+    return diffusion.average_depth(integrand, **kwargs) / diffusion.average_depth(
+        eta, **kwargs
     )
 
 
@@ -2472,7 +2540,6 @@ def _covariance_signal(
     def integrand(depth: u.Quantity | na.AbstractScalar) -> na.AbstractScalar:
         eta = _cce_differential(
             depth=depth,
-            absorption=absorption,
             thickness_implant=thickness_implant,
             cce_backsurface=cce_backsurface,
         )
@@ -2505,24 +2572,23 @@ def _covariance_signal(
 
 def _cce_differential(
     depth: u.Quantity | na.AbstractScalar,
-    absorption: u.Quantity | na.AbstractScalar,
     thickness_implant: u.Quantity | na.AbstractScalar,
     cce_backsurface: u.Quantity | na.AbstractScalar,
 ) -> na.AbstractScalar:
     """
     The differential charge collection efficiency,
     the fraction of the electrons created at a given depth which survive the
-    implant layer, as in :func:`charge_collection_efficiency`,
-    written in terms of optical depths as in :func:`vmr_signal`.
+    implant layer, as in :func:`charge_collection_efficiency`.
+
+    It rises linearly from `cce_backsurface` on the back surface to one
+    where the implant layer ends, and is one everywhere if there is no
+    implant layer.
 
     Parameters
     ----------
     depth
         The distance from the back surface of the sensor at which the
         electrons were created.
-    absorption
-        The absorption coefficient of the light-sensitive region,
-        per unit perpendicular depth.
     thickness_implant
         The thickness of the implant layer.
     cce_backsurface
@@ -2530,9 +2596,11 @@ def _cce_differential(
         of the sensor.
     """
     n0 = cce_backsurface
-    az = (absorption * depth).to(u.dimensionless_unscaled).value
-    aW = (absorption * thickness_implant).to(u.dimensionless_unscaled).value
-    return np.minimum(n0 + (1 - n0) * az / aW, 1)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        ratio = (depth / thickness_implant).to(u.dimensionless_unscaled).value
+        result = np.minimum(n0 + (1 - n0) * ratio, 1)
+    # without an implant layer, every depth is past it
+    return np.where(thickness_implant > 0, result, 1)
 
 
 _optical_depth_gain_min = 1e-7
@@ -3120,6 +3188,33 @@ class AbstractSensorMaterial(
         """
 
     @abc.abstractmethod
+    def mtf(
+        self,
+        wavelength: u.Quantity | na.AbstractScalar,
+        frequency: na.AbstractCartesian2dVectorArray,
+        direction: float | na.AbstractScalar = 1,
+    ) -> na.AbstractScalar:
+        """
+        The modulation transfer function of the charge diffusion of this
+        material: the Fourier transform of the charge each absorbed photon
+        leaves to be measured, normalized to one at zero frequency,
+        before the pixels integrate it.
+
+        This is the transform of the kernel of :meth:`kernel`, without the
+        pixels, so it is one everywhere if charge does not diffuse.
+
+        Parameters
+        ----------
+        wavelength
+            The vacuum wavelength of the absorbed photons.
+        frequency
+            The spatial frequencies along each axis, in cycles per unit length.
+        direction
+            The cosine of the refracted angle inside the light-sensitive region,
+            as produced by :meth:`direction_refracted`.
+        """
+
+    @abc.abstractmethod
     def kernel_covariance(
         self,
         wavelength: u.Quantity | na.AbstractScalar,
@@ -3379,6 +3474,16 @@ class IdealSensorMaterial(
             inputs=inputs,
             outputs=center * u.electron / u.photon,
         )
+
+    def mtf(
+        self,
+        wavelength: u.Quantity | na.AbstractScalar,
+        frequency: na.AbstractCartesian2dVectorArray,
+        direction: float | na.AbstractScalar = 1,
+    ) -> na.AbstractScalar:
+        # the charge of an ideal sensor does not diffuse
+        shape = na.shape_broadcasted(frequency, wavelength)
+        return na.broadcast_to(na.ScalarArray(1.0), shape)
 
     def kernel_covariance(
         self,
@@ -3998,6 +4103,24 @@ class AbstractBackIlluminatedSiliconSensorMaterial(
             axis_y=axis_y,
             num=num,
             **self._arguments(wavelength, direction, width_pixel),
+        )
+
+    def mtf(
+        self,
+        wavelength: u.Quantity | na.AbstractScalar,
+        frequency: na.AbstractCartesian2dVectorArray,
+        direction: float | na.AbstractScalar = 1,
+    ) -> na.AbstractScalar:
+        # the cloud is transformed before the pixels integrate it, so it
+        # takes the model of diffusion whatever the width of a pixel
+        arguments = self._arguments(wavelength, direction, width_pixel=None)
+        return _mtf_signal(
+            frequency=frequency,
+            absorption=arguments["absorption"],
+            thickness_implant=arguments["thickness_implant"],
+            thickness_substrate=arguments["thickness_substrate"],
+            diffusion=self.diffusion,
+            cce_backsurface=arguments["cce_backsurface"],
         )
 
     def kernel_covariance(
