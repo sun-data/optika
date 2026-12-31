@@ -199,6 +199,18 @@ def energy_pair(
             ax.set_xscale("log")
             ax.set_xlabel(f"incident photon energy ({ax.get_xlabel()})")
             ax.set_ylabel(f"pair-production energy ({ax.get_ylabel()})")
+
+    Notes
+    -----
+    The pair energy is interpolated between the energies and the temperatures
+    of the table of :cite:t:`Ramanathan2020`, which lists the probability of
+    each number of pairs, and whose rows below the band gap are empty.
+    Between the last energy of the table at which no pairs are made and the
+    first at which they are, a fraction of the photons makes a pair.
+    That fraction is interpolated between the two rows, as the Monte Carlo
+    simulation of :func:`electrons_measured` does, and the pair energy is the
+    energy of the photon divided by it.
+    Below the table no pairs are made and the pair energy is infinite.
     """
     energy = wavelength.to(u.eV, equivalencies=u.spectral())
     temperature = temperature.to(u.K, equivalencies=u.temperature())
@@ -232,6 +244,19 @@ def energy_pair(
         fp=energy_pair,
         right=_energy_pair_inf.value,
     )
+
+    # Between the last energy of the table at which no pairs are made and the
+    # first at which they are, the pair energy interpolated above is infinite,
+    # though a fraction of the photons there make a pair according to
+    # `probability_of_n_pairs`, which the Monte Carlo simulation samples.
+    # So the pair energy there is the energy of the photon over the mean of
+    # that distribution, which is still infinite below the table.
+    gap = np.isinf(energy_pair)
+    if np.any(gap):
+        pn = probability_of_n_pairs(wavelength, temperature)
+        mean = (pn.inputs * pn.outputs).sum("num_electron")
+        with np.errstate(divide="ignore"):
+            energy_pair = np.where(gap, energy / mean, energy_pair)
 
     return energy_pair
 
@@ -364,6 +389,19 @@ def fano_factor(
         ax.set_xscale("log");
         ax.set_xlabel(f"wavelength ({wavelength.unit:latex_inline})");
         ax.set_ylabel(f"Fano factor ({f.unit:latex_inline})");
+
+    Notes
+    -----
+    The Fano factor is interpolated between the energies and the temperatures
+    of the table of :cite:t:`Ramanathan2020`, which lists the probability of
+    each number of pairs, and whose rows below the band gap are empty.
+    Between the last energy of the table at which no pairs are made and the
+    first at which they are, a photon makes one pair with a probability
+    :math:`p`, which is interpolated between the two rows as the Monte Carlo
+    simulation of :func:`electrons_measured` does,
+    so the Fano factor is :math:`1 - p`.
+    Below the table no pairs are made, nothing varies,
+    and the Fano factor is zero.
     """
 
     energy = wavelength.to(u.eV, equivalencies=u.spectral())
@@ -400,6 +438,22 @@ def fano_factor(
         xp=_temperature,
         fp=fano_factor,
     )
+
+    # Between the last energy of the table at which no pairs are made and the
+    # first at which they are, and below the table, the Fano factor
+    # interpolated above is undefined.
+    # There it is that of `probability_of_n_pairs`, which the Monte Carlo
+    # simulation samples, and zero where no pairs are made at all,
+    # since nothing varies there.
+    gap = np.isnan(fano_factor)
+    if np.any(gap):
+        pn = probability_of_n_pairs(wavelength, temperature)
+        mean = (pn.inputs * pn.outputs).sum("num_electron")
+        mean_square = (np.square(pn.inputs) * pn.outputs).sum("num_electron")
+        with np.errstate(invalid="ignore"):
+            fano_gap = (mean_square - np.square(mean)) / mean
+        fano_gap = np.where(mean == 0, 0, fano_gap)
+        fano_factor = np.where(gap, fano_gap, fano_factor)
 
     return fano_factor * u.electron / u.photon
 
@@ -457,6 +511,15 @@ def probability_of_n_pairs(
         The vacuum wavelength of the incident photons.
     temperature
         The temperature of the silicon detector.
+
+    Notes
+    -----
+    The table of :cite:t:`Ramanathan2020` lists the probabilities of 1 to 20
+    pairs, and its rows below the band gap are empty.
+    So between the last energy of the table at which no pairs are made and
+    the first at which they are, the interpolated probabilities add up to
+    less than one, and to zero below the table.
+    The rest is the probability that the photon makes no pair.
     """
 
     energy = wavelength.to(u.eV, equivalencies=u.spectral())
@@ -1391,11 +1454,14 @@ def _electrons_measured_numba(  # pragma: nocover
                     if low_energy:
                         x_ij = random.uniform(0, 1)
 
+                        # near the band gap the probabilities add up to less
+                        # than one, and the rest is the probability that
+                        # the photon makes no pair
+                        n_ij = 0
                         for k_ij in range(num_n):
                             if cmf_i[k_ij] > x_ij:
+                                n_ij = n_i[k_ij]
                                 break
-
-                        n_ij = n_i[k_ij]
 
                     else:
                         n_ij = random.normalvariate(
