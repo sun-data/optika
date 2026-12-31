@@ -521,13 +521,18 @@ def charge_collection_efficiency(
     refracted angle, and reduces to :math:`\alpha` at normal incidence) makes
     Equation :eq:`cce` valid at any incidence angle without further modification.
     """
-    z0 = absorption * thickness_implant
-    exp_z0 = np.exp(-z0)
+    # the negative of the optical depth of the implant layer, which is kept
+    # away from zero so that the ratio below is one, its limit, for a sensor
+    # without an implant layer or one which does not absorb
+    x = (absorption * -thickness_implant).to(u.dimensionless_unscaled).value
+    x = np.minimum(x, -np.finfo(float).tiny)
 
-    term_1 = cce_backsurface
-    term_2 = ((1 - cce_backsurface) / z0) * (1 - exp_z0)
+    # the ratio in parentheses of the last equation above
+    fraction = np.expm1(x) / x
 
-    return term_1 + term_2
+    result = cce_backsurface + (1 - cce_backsurface) * fraction
+
+    return result << u.dimensionless_unscaled
 
 
 def quantum_efficiency_effective(
@@ -1716,7 +1721,13 @@ def _vmr_signal(
         n0 = cce_backsurface
         aW = absorption * thickness_implant
         aW = aW.to(u.dimensionless_unscaled).value
+
+        # the VMR of the CCE divides by the optical depth of the implant
+        # layer, and vanishes with it
+        nonzero = aW != 0
+        aW = np.where(nonzero, aW, 1)
         F_cce = 2 * np.exp(-aW) * np.square((n0 - 1) / aW) * (np.sinh(aW) - aW) / cce
+        F_cce = np.where(nonzero, F_cce, 0)
 
         unit = u.electron / u.photon
 
@@ -1726,11 +1737,15 @@ def _vmr_signal(
 
     if _spreads(diffusion, width_pixel):
         n0 = cce_backsurface
-        aW = (absorption * thickness_implant).to(u.dimensionless_unscaled).value
 
         def integrand(depth: u.Quantity | na.AbstractScalar) -> na.AbstractScalar:
-            az = (absorption * depth).to(u.dimensionless_unscaled).value
-            eta = np.minimum(n0 + (1 - n0) * az / aW, 1)
+            # the differential CCE, which is one at every depth if there is
+            # no implant layer
+            with np.errstate(divide="ignore", invalid="ignore"):
+                ratio = depth / thickness_implant
+                ratio = ratio.to(u.dimensionless_unscaled).value
+                eta = np.minimum(n0 + (1 - n0) * ratio, 1)
+            eta = np.where(thickness_implant > 0, eta, 1)
             D = diffusion.probability_same_pixel(
                 depth=depth,
                 thickness_substrate=thickness_substrate,

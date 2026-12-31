@@ -1,6 +1,7 @@
 from typing import Callable
 import dataclasses
 import functools
+import warnings
 import pytest
 import scipy.optimize
 import numpy as np
@@ -156,6 +157,48 @@ def test_charge_collection_efficiency(
 
 
 @pytest.mark.parametrize(
+    argnames="cce_backsurface",
+    argvalues=[
+        0,
+        0.2,
+        1,
+    ],
+)
+def test_charge_collection_efficiency_thin(cce_backsurface: float) -> None:
+    """
+    The charge collection efficiency approaches one as the optical depth of
+    the implant layer vanishes, and is one for a sensor without an implant
+    layer and for one which does not absorb,
+    without a division by zero.
+    """
+    cce = optika.sensors.charge_collection_efficiency
+    kwargs = dict(cce_backsurface=cce_backsurface)
+    absorption = na.ScalarArray([0, 1, np.nan] / u.um, axes="absorption")
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        no_implant = cce(1 / u.um, thickness_implant=0 * u.AA, **kwargs)
+        no_absorption = cce(0 / u.um, thickness_implant=1500 * u.AA, **kwargs)
+        neither = cce(0 / u.um, thickness_implant=0 * u.AA, **kwargs)
+        thin = cce(1e-10 / u.um, thickness_implant=1 * u.um, **kwargs)
+        mixed = cce(absorption, thickness_implant=1500 * u.AA, **kwargs)
+
+    assert no_implant == 1
+    assert no_absorption == 1
+    assert neither == 1
+
+    # to first order, the implant layer loses half of its optical depth
+    # times the fraction of the charge lost on the back surface
+    thin_expected = 1 - (1 - cce_backsurface) * 1e-10 / 2
+    assert np.isclose(thin, thin_expected, rtol=1e-14, atol=0)
+
+    mixed = mixed.ndarray
+    assert mixed[0] == 1
+    assert cce_backsurface <= mixed[1] <= 1
+    assert np.isnan(mixed[2])
+
+
+@pytest.mark.parametrize(
     argnames="wavelength",
     argvalues=[
         304 * u.AA,
@@ -212,6 +255,31 @@ def test_quantum_efficiency_effective(
     )
     assert np.all(result >= 0)
     assert np.all(result <= 1)
+
+
+def test_quantum_efficiency_effective_no_implant() -> None:
+    """
+    A sensor without an implant layer collects all of the charge,
+    so its effective quantum efficiency is the fraction of the light which
+    it absorbs, which is zero beyond the band gap of silicon.
+    """
+    kwargs = dict(
+        wavelength=na.geomspace(10, 12000, axis="wavelength", num=11) * u.AA,
+        thickness_substrate=14 * u.um,
+    )
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        result = optika.sensors.quantum_efficiency_effective(
+            thickness_implant=0 * u.AA,
+            **kwargs,
+        )
+
+    absorbance = optika.sensors.absorbance(**kwargs).average
+
+    assert np.all(result == absorbance)
+    assert np.all(result[dict(wavelength=slice(None, ~0))] > 0)
+    assert result[dict(wavelength=~0)] == 0
 
 
 @pytest.mark.parametrize(
@@ -1023,6 +1091,68 @@ def test_vmr_signal_temperature(temperature: u.Quantity) -> None:
     assert np.allclose(result, (iqy + fano) * u.photon)
 
 
+@pytest.mark.parametrize(
+    argnames="cce_backsurface",
+    argvalues=[
+        0,
+        0.5,
+        1,
+    ],
+)
+@pytest.mark.parametrize(
+    argnames="diffusion",
+    argvalues=[
+        None,
+        optika.sensors.diffusion.SlabDiffusionModel(thickness_depletion=7 * u.um),
+    ],
+)
+def test_vmr_signal_no_implant(
+    cce_backsurface: float,
+    diffusion: None | optika.sensors.diffusion.AbstractDiffusionModel,
+) -> None:
+    """
+    A sensor without an implant layer collects all of the charge whatever
+    the efficiency on its back surface, so the variance-to-mean ratio of its
+    signal is that of a sensor whose implant layer loses nothing,
+    it is approached as the implant layer thins,
+    and it is found without a division by zero.
+    """
+    kwargs = dict(
+        wavelength=na.geomspace(1, 7000, axis="wavelength", num=13) * u.AA,
+        thickness_substrate=14 * u.um,
+        diffusion=diffusion,
+        width_pixel=None if diffusion is None else 15 * u.um,
+    )
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        result = optika.sensors.vmr_signal(
+            thickness_implant=0 * u.AA,
+            cce_backsurface=cce_backsurface,
+            **kwargs,
+        )
+
+    expected = optika.sensors.vmr_signal(
+        thickness_implant=1500 * u.AA,
+        cce_backsurface=1,
+        **kwargs,
+    )
+    assert np.allclose(result, expected, rtol=1e-6)
+
+    kwargs["wavelength"] = 304 * u.AA
+    thin = optika.sensors.vmr_signal(
+        thickness_implant=0.1 * u.AA,
+        cce_backsurface=cce_backsurface,
+        **kwargs,
+    )
+    limit = optika.sensors.vmr_signal(
+        thickness_implant=0 * u.AA,
+        cce_backsurface=cce_backsurface,
+        **kwargs,
+    )
+    assert np.isclose(thin, limit, rtol=1e-3)
+
+
 @pytest.mark.parametrize("temperature", [150, 223, 300] * u.K)
 def test_covariance_signal_temperature(temperature: u.Quantity) -> None:
     """
@@ -1073,6 +1203,58 @@ def test_covariance_signal_zero_pixels() -> None:
     )
     expected = optika.sensors.covariance_signal(**kwargs)
     assert np.all(result.outputs == expected.outputs)
+
+
+@pytest.mark.parametrize(
+    argnames="cce_backsurface",
+    argvalues=[
+        0,
+        0.5,
+        1,
+    ],
+)
+def test_no_implant_no_diffusion(cce_backsurface: float) -> None:
+    """
+    A material without an implant layer collects all of the charge whatever
+    the efficiency on its back surface, so if its charge does not diffuse,
+    its efficiencies, its signal, its kernel and the covariance of its noise
+    are those of a material whose implant layer loses nothing,
+    and none is found with a division by zero.
+    """
+    a = optika.sensors.materials.BackIlluminatedSiliconSensorMaterial(
+        thickness_substrate=14 * u.um,
+        cce_backsurface=cce_backsurface,
+    )
+    b = optika.sensors.materials.BackIlluminatedSiliconSensorMaterial(
+        thickness_implant=1500 * u.AA,
+        thickness_substrate=14 * u.um,
+        cce_backsurface=1,
+    )
+    wavelength = na.geomspace(1, 7000, axis="wavelength", num=13) * u.AA
+    photons = na.broadcast_to(50 * u.photon, dict(pixel_x=5, pixel_y=6))
+    axis_kernel = dict(axis_x="kernel_x", axis_y="kernel_y")
+
+    assert a.thickness_implant == 0
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        cce = a.charge_collection_efficiency(wavelength)
+        eqe = a.quantum_efficiency_effective(wavelength)
+        probability = a.probability_measurement(wavelength)
+        signal = a.signal(photons, wavelength, noise=False)
+        kernel = a.kernel(wavelength, **axis_kernel)
+        covariance = a.kernel_covariance(wavelength, **axis_kernel)
+
+    assert np.all(cce == 1)
+    assert np.all(eqe == b.quantum_efficiency_effective(wavelength))
+    assert np.all(probability == b.probability_measurement(wavelength))
+    assert np.all(signal == b.signal(photons, wavelength, noise=False))
+    assert np.all(kernel.outputs == b.kernel(wavelength, **axis_kernel).outputs)
+    assert np.allclose(
+        covariance.outputs,
+        b.kernel_covariance(wavelength, **axis_kernel).outputs,
+        rtol=1e-12,
+    )
 
 
 def test_covariance_signal_uncertain() -> None:
