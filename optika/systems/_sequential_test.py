@@ -6324,6 +6324,65 @@ def test_denormalize_polar_interpolates_the_rings_in_polar_coordinates():
     assert np.allclose(result.y, radius * np.sin(angle))
 
 
+def test_denormalize_polar_keeps_a_sector_of_an_annulus_round():
+    """
+    The rings of a sector of an annulus do not close on themselves, so the
+    mean of their samples lies near the samples and not at the center of
+    the annulus.  The map interpolates about the center of the circle
+    fitted to the outer ring instead, so both edges stay round wherever the
+    annulus is centered.
+    """
+    axis = "_edge"
+    center = na.Cartesian2dVectorArray(x=4, y=-3) * u.mm
+    half_width = 20 * u.deg
+    azimuth = 180 * u.deg + na.linspace(-1, 1, axis=axis, num=21) * half_width
+
+    def ring(radius: u.Quantity) -> na.Cartesian2dVectorArray:
+        return center + na.Cartesian2dVectorArray(
+            x=radius * np.cos(azimuth),
+            y=radius * np.sin(azimuth),
+        )
+
+    edge = np.concatenate([ring(75 * u.mm), ring(73 * u.mm)], axis=axis)
+
+    normalized = na.Cartesian2dVectorArray(
+        x=na.linspace(-1, 1, axis="_azimuth", num=201),
+        y=na.linspace(-1, 1, axis="_radius", num=3),
+    )
+
+    result = optika.systems.AbstractSequentialSystem._denormalize_polar(
+        normalized=normalized,
+        edge=edge,
+        axis=axis,
+    )
+
+    radius = 74 * u.mm + normalized.y * u.mm
+    angle = 180 * u.deg + normalized.x * half_width
+
+    assert np.allclose(result.x, center.x + radius * np.cos(angle))
+    assert np.allclose(result.y, center.y + radius * np.sin(angle))
+
+
+def test_denormalize_polar_needs_a_curved_edge():
+    """
+    A straight edge has no center to interpolate about.
+    """
+    axis = "_edge"
+    x = na.linspace(-1, 1, axis=axis, num=5) * u.mm
+
+    def ring(y: u.Quantity) -> na.Cartesian2dVectorArray:
+        return na.Cartesian2dVectorArray(x=x, y=y + 0 * x)
+
+    edge = np.concatenate([ring(2 * u.mm), ring(1 * u.mm)], axis=axis)
+
+    with pytest.raises(ValueError, match="straight line"):
+        optika.systems.AbstractSequentialSystem._denormalize_polar(
+            normalized=na.Cartesian2dVectorArray(0, 0),
+            edge=edge,
+            axis=axis,
+        )
+
+
 def test_coordinates_pupil_must_be_rectangular_or_polar():
     a = dataclasses.replace(_system_newtonian, coordinates_pupil="cylindrical")
     with pytest.raises(ValueError, match="coordinates_pupil"):
