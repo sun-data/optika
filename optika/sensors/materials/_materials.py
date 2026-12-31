@@ -2108,7 +2108,6 @@ def _kernel_collection(
     def integrand(depth: u.Quantity | na.AbstractScalar) -> na.AbstractScalar:
         eta = _cce_differential(
             depth=depth,
-            absorption=absorption,
             thickness_implant=thickness_implant,
             cce_backsurface=cce_backsurface,
         )
@@ -2183,7 +2182,6 @@ def _mtf_signal(
     def eta(depth: u.Quantity | na.AbstractScalar) -> na.AbstractScalar:
         return _cce_differential(
             depth=depth,
-            absorption=absorption,
             thickness_implant=thickness_implant,
             cce_backsurface=cce_backsurface,
         )
@@ -2542,7 +2540,6 @@ def _covariance_signal(
     def integrand(depth: u.Quantity | na.AbstractScalar) -> na.AbstractScalar:
         eta = _cce_differential(
             depth=depth,
-            absorption=absorption,
             thickness_implant=thickness_implant,
             cce_backsurface=cce_backsurface,
         )
@@ -2575,24 +2572,23 @@ def _covariance_signal(
 
 def _cce_differential(
     depth: u.Quantity | na.AbstractScalar,
-    absorption: u.Quantity | na.AbstractScalar,
     thickness_implant: u.Quantity | na.AbstractScalar,
     cce_backsurface: u.Quantity | na.AbstractScalar,
 ) -> na.AbstractScalar:
     """
     The differential charge collection efficiency,
     the fraction of the electrons created at a given depth which survive the
-    implant layer, as in :func:`charge_collection_efficiency`,
-    written in terms of optical depths as in :func:`vmr_signal`.
+    implant layer, as in :func:`charge_collection_efficiency`.
+
+    It rises linearly from `cce_backsurface` on the back surface to one
+    where the implant layer ends, and is one everywhere if there is no
+    implant layer.
 
     Parameters
     ----------
     depth
         The distance from the back surface of the sensor at which the
         electrons were created.
-    absorption
-        The absorption coefficient of the light-sensitive region,
-        per unit perpendicular depth.
     thickness_implant
         The thickness of the implant layer.
     cce_backsurface
@@ -2600,9 +2596,11 @@ def _cce_differential(
         of the sensor.
     """
     n0 = cce_backsurface
-    az = (absorption * depth).to(u.dimensionless_unscaled).value
-    aW = (absorption * thickness_implant).to(u.dimensionless_unscaled).value
-    return np.minimum(n0 + (1 - n0) * az / aW, 1)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        ratio = (depth / thickness_implant).to(u.dimensionless_unscaled).value
+        result = np.minimum(n0 + (1 - n0) * ratio, 1)
+    # without an implant layer, every depth is past it
+    return np.where(thickness_implant > 0, result, 1)
 
 
 _optical_depth_gain_min = 1e-7

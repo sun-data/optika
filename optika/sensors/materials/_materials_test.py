@@ -1,6 +1,7 @@
 from typing import Callable
 import dataclasses
 import functools
+import warnings
 import pytest
 import scipy.optimize
 import numpy as np
@@ -1825,14 +1826,141 @@ def test_backproject_no_implant() -> None:
     wavelength = 304 * u.AA
     photons = na.broadcast_to(50 * u.photon, shape)
 
-    # the differential charge collection efficiency divides by the
-    # thickness of the implant, and is one below it all the same
-    with np.errstate(divide="ignore"):
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
         electrons = material.signal(photons, wavelength, noise=False, **kwargs)
         result = material.backproject(electrons, wavelength, **kwargs)
 
     assert np.all(np.isfinite(result.ndarray))
     assert np.isclose(result[dict(pixel_x=12, pixel_y=12)], 50 * u.photon, rtol=1e-5)
+
+
+@pytest.mark.parametrize(
+    argnames="thickness_implant",
+    argvalues=[
+        0 * u.AA,
+        1500 * u.AA,
+        20 * u.um,
+    ],
+)
+@pytest.mark.parametrize(
+    argnames="cce_backsurface",
+    argvalues=[
+        0.2,
+        1,
+    ],
+)
+def test_mtf_signal(
+    thickness_implant: u.Quantity,
+    cce_backsurface: float,
+) -> None:
+    """
+    The MTF of the signal is the MTF of each depth averaged with the
+    differential charge collection efficiency as its weight,
+    for a sensor which absorbs everything at its surface, one which absorbs
+    nothing, an implant which is thicker than the region,
+    and a sensor without an implant, which collects all of the charge,
+    and it is found without a division by zero.
+    """
+    materials = optika.sensors.materials._materials
+    thickness_substrate = 14 * u.um
+    diffusion = optika.sensors.diffusion.SlabDiffusionModel(
+        thickness_depletion=7 * u.um,
+    )
+    absorption = na.ScalarArray(
+        ndarray=np.append(0, np.geomspace(1e-12, 1e3, num=31)) / u.um,
+        axes="absorption",
+    )
+    frequency = na.Cartesian2dVectorArray(
+        x=na.linspace(0, 50, axis="frequency", num=6) / u.mm,
+        y=10 / u.mm,
+    )
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        result = materials._mtf_signal(
+            frequency=frequency,
+            absorption=absorption,
+            thickness_implant=thickness_implant,
+            thickness_substrate=thickness_substrate,
+            diffusion=diffusion,
+            cce_backsurface=cce_backsurface,
+        )
+
+    def eta(depth: u.Quantity | na.AbstractScalar) -> na.AbstractScalar:
+        """The differential charge collection efficiency at a depth."""
+        if thickness_implant == 0:
+            return 1 + 0 * depth.value
+        slope = (1 - cce_backsurface) / thickness_implant
+        return np.minimum(cce_backsurface + slope * depth, 1)
+
+    def weighted(depth: u.Quantity | na.AbstractScalar) -> na.AbstractScalar:
+        """The MTF of a depth times the fraction of its charge collected."""
+        return eta(depth) * diffusion.mtf(depth, thickness_substrate, frequency)
+
+    kwargs = dict(
+        absorption=absorption,
+        thickness_substrate=thickness_substrate,
+        depth_break=thickness_implant,
+    )
+    expected = diffusion.average_depth(weighted, **kwargs)
+    expected = expected / diffusion.average_depth(eta, **kwargs)
+
+    assert np.allclose(result, expected, rtol=1e-12)
+    assert np.all(np.isfinite(result.ndarray))
+    assert np.all(result > 0)
+    assert np.all(result <= 1)
+
+
+@pytest.mark.parametrize(
+    argnames="cce_backsurface",
+    argvalues=[
+        0,
+        0.5,
+        1,
+    ],
+)
+def test_no_implant(cce_backsurface: float) -> None:
+    """
+    A sensor without an implant collects all of the charge whatever the
+    efficiency on its back surface, so its kernel and its MTF are those of a
+    sensor with an implant which loses nothing,
+    and neither is found with a division by zero.
+    """
+    kwargs = dict(
+        thickness_substrate=14 * u.um,
+        diffusion=optika.sensors.diffusion.SlabDiffusionModel(
+            thickness_depletion=7 * u.um,
+        ),
+    )
+    a = optika.sensors.materials.BackIlluminatedSiliconSensorMaterial(
+        cce_backsurface=cce_backsurface,
+        **kwargs,
+    )
+    b = optika.sensors.materials.BackIlluminatedSiliconSensorMaterial(
+        thickness_implant=1500 * u.AA,
+        cce_backsurface=1,
+        **kwargs,
+    )
+    wavelength = 304 * u.AA
+    frequency = na.Cartesian2dVectorArray(
+        x=na.linspace(0, 50, axis="frequency", num=6) / u.mm,
+        y=10 / u.mm,
+    )
+    kwargs_kernel = dict(axis_x="kernel_x", axis_y="kernel_y", width_pixel=16 * u.um)
+
+    assert a.thickness_implant == 0
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        mtf = a.mtf(wavelength, frequency)
+        kernel = a.kernel(wavelength, **kwargs_kernel)
+
+    mtf_expected = b.mtf(wavelength, frequency)
+    kernel_expected = b.kernel(wavelength, **kwargs_kernel)
+
+    assert np.allclose(mtf, mtf_expected, rtol=1e-6)
+    assert np.allclose(kernel.outputs, kernel_expected.outputs, rtol=1e-6)
 
 
 @pytest.mark.parametrize(
