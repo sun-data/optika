@@ -1,5 +1,6 @@
 import abc
 import dataclasses
+import numpy as np
 import named_arrays as na
 import optika
 
@@ -84,7 +85,7 @@ class InterpolatedEffectiveAreaModel(
     """
 
     wavelength: na.AbstractScalar = dataclasses.MISSING
-    """The wavelength of each calibration point."""
+    """The wavelength of each calibration point, in any order."""
 
     area: na.AbstractScalar = dataclasses.MISSING
     """The measured effective area at each calibration point."""
@@ -104,9 +105,32 @@ class InterpolatedEffectiveAreaModel(
         self,
         wavelength: na.AbstractScalar,
     ) -> na.AbstractScalar:
+        axis = self.axis_wavelength
+        wavelength_calibration = self.wavelength
+        area = self.area
+
+        # Checked here since broadcasting would stretch a single point to match.
+        num_wavelength = na.shape(wavelength_calibration).get(axis)
+        num_area = na.shape(area).get(axis)
+        if num_wavelength != num_area:
+            raise ValueError(
+                f"`wavelength` and `area` must have the same number of points "
+                f"along {axis!r}, got {num_wavelength} and {num_area}."
+            )
+
+        # Broadcast against one another before sorting, since the sorted index
+        # spans every axis of the wavelength, not only `axis`.
+        shape = na.shape_broadcasted(wavelength_calibration, area)
+        wavelength_calibration = na.broadcast_to(wavelength_calibration, shape)
+        area = na.broadcast_to(area, shape)
+
+        # The interpolation needs increasing wavelengths and does not check
+        # for them, returning the wrong areas if they are in any other order.
+        index = np.argsort(wavelength_calibration, axis=axis, kind="stable")
+
         return na.interp(
             wavelength,
-            self.wavelength,
-            self.area,
-            axis=self.axis_wavelength,
+            wavelength_calibration[index],
+            area[index],
+            axis=axis,
         )
