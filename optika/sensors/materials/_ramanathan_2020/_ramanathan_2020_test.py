@@ -121,9 +121,9 @@ def test_bandgap_moments(temperature: u.Quantity) -> None:
     of pairs which the Monte Carlo simulation samples, the pair energy is the
     energy of the photon over that mean, and all of them are found quietly.
     Below the table no pairs are made, so the yield and the Fano factor
-    are zero and the pair energy is infinite.
+    are zero and the pair energy is infinite, down to a photon of no energy.
     """
-    energy = na.linspace(0.9, 1.3, axis="energy", num=161) * u.eV
+    energy = na.linspace(0, 1.3, axis="energy", num=521) * u.eV
     unit = u.electron / u.photon
 
     with warnings.catch_warnings():
@@ -161,6 +161,59 @@ def test_bandgap_moments(temperature: u.Quantity) -> None:
     # a photon which makes one pair with a probability has a Fano factor
     # of one minus that probability
     assert np.allclose(fano[iqy > 0], 1 - iqy[iqy > 0])
+
+
+@pytest.mark.parametrize(
+    argnames="function",
+    argvalues=[
+        _ramanathan_2020.energy_pair,
+        _ramanathan_2020.quantum_yield_ideal,
+        _ramanathan_2020.fano_factor,
+    ],
+)
+@pytest.mark.parametrize("uncertain", ["temperature", "wavelength"])
+def test_bandgap_uncertain(
+    function: Callable[..., na.AbstractScalar],
+    uncertain: str,
+) -> None:
+    """
+    An uncertain temperature or energy of the photon gives the value of its
+    nominal value and of each sample of its distribution on its own,
+    whether all, some or none of them lie between the last energy of the
+    table at which no pairs are made and the first at which they are.
+    """
+    axis = na.UncertainScalarArray.axis_distribution
+    kwargs = dict(wavelength=1.07 * u.um, temperature=250 * u.K)
+    samples = dict(
+        temperature=[
+            [240, 250, 260, 270] * u.K,
+            [240, 250, 260, 300] * u.K,
+            [300, 310, 320, 330] * u.K,
+        ],
+        wavelength=[
+            [1.12, 1.14, 1.16, 1.18] * u.eV,
+            [1.0, 1.14, 1.16, 1.3] * u.eV,
+            [1.5, 2.0, 2.5, 3.0] * u.eV,
+        ],
+    )
+
+    for distribution in samples[uncertain]:
+        nominal = distribution[1]
+        value = na.UncertainScalarArray(
+            nominal=nominal,
+            distribution=na.ScalarArray(distribution, axes=axis),
+        )
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            result = function(**(kwargs | {uncertain: value}))
+
+        assert isinstance(result, na.AbstractUncertainScalarArray)
+        expected = function(**(kwargs | {uncertain: nominal}))
+        assert result.nominal == expected
+        for i, sample in enumerate(distribution):
+            expected = function(**(kwargs | {uncertain: sample}))
+            assert result.distribution[{axis: i}] == expected
 
 
 @pytest.mark.parametrize("temperature", [218.15, 300] * u.K)

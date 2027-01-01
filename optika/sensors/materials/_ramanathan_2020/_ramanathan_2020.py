@@ -99,6 +99,24 @@ def _probability_of_n_pairs_ramanathan() -> na.FunctionArray[
     )
 
 
+def _any(a: bool | na.AbstractScalar) -> bool:
+    """
+    Whether any element of an array is true, in its nominal value or in any
+    sample of its distribution if it is uncertain.
+
+    The truth value of an uncertain array is that of its nominal value and of
+    every sample at once, which is not what a test for any element needs.
+
+    Parameters
+    ----------
+    a
+        The array to test.
+    """
+    if isinstance(a, na.AbstractUncertainScalarArray):
+        return bool(np.any(a.nominal)) or bool(np.any(a.distribution))
+    return bool(np.any(a))
+
+
 def energy_bandgap(
     temperature: u.Quantity | na.ScalarArray = 300 * u.K,
 ) -> na.ScalarArray:
@@ -252,11 +270,13 @@ def energy_pair(
     # So the pair energy there is the energy of the photon over the mean of
     # that distribution, which is still infinite below the table.
     gap = np.isinf(energy_pair)
-    if np.any(gap):
+    if _any(gap):
         pn = probability_of_n_pairs(wavelength, temperature)
         mean = (pn.inputs * pn.outputs).sum("num_electron")
-        with np.errstate(divide="ignore"):
-            energy_pair = np.where(gap, energy / mean, energy_pair)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            energy_pair_gap = energy / mean
+        energy_pair_gap = np.where(mean > 0, energy_pair_gap, np.inf * u.eV)
+        energy_pair = np.where(gap, energy_pair_gap, energy_pair)
 
     return energy_pair
 
@@ -446,7 +466,7 @@ def fano_factor(
     # simulation samples, and zero where no pairs are made at all,
     # since nothing varies there.
     gap = np.isnan(fano_factor)
-    if np.any(gap):
+    if _any(gap):
         pn = probability_of_n_pairs(wavelength, temperature)
         mean = (pn.inputs * pn.outputs).sum("num_electron")
         mean_square = (np.square(pn.inputs) * pn.outputs).sum("num_electron")
