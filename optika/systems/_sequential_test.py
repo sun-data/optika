@@ -6363,24 +6363,35 @@ def test_denormalize_polar_keeps_a_sector_of_an_annulus_round():
     assert np.allclose(result.y, center.y + radius * np.sin(angle))
 
 
-def test_denormalize_polar_needs_a_curved_edge():
+def test_center_ring_of_a_straight_edge_is_its_mean():
     """
-    A straight edge has no center to interpolate about.
+    A straight edge has no circle to fit, so its center falls back to the
+    mean of its samples, without disturbing the center of a curved edge in
+    the same array.  The edge of a field position outside the field of view
+    can be straight, where it is held inside the box shared by every field
+    position.
     """
     axis = "_edge"
-    x = na.linspace(-1, 1, axis=axis, num=5) * u.mm
+    azimuth = na.linspace(160, 200, axis=axis, num=5) * u.deg
+    arc = na.Cartesian2dVectorArray(
+        x=4 * u.mm + 75 * u.mm * np.cos(azimuth),
+        y=-3 * u.mm + 75 * u.mm * np.sin(azimuth),
+    )
+    line = na.Cartesian2dVectorArray(
+        x=-71 * u.mm + 0 * arc.x,
+        y=arc.y,
+    )
+    ring = na.stack([arc, line], axis="_field")
 
-    def ring(y: u.Quantity) -> na.Cartesian2dVectorArray:
-        return na.Cartesian2dVectorArray(x=x, y=y + 0 * x)
+    result = optika.systems.AbstractSequentialSystem._center_ring(
+        ring=ring,
+        axis=axis,
+    )
 
-    edge = np.concatenate([ring(2 * u.mm), ring(1 * u.mm)], axis=axis)
+    mean = line[{axis: slice(None, -1)}].mean(axis)
 
-    with pytest.raises(ValueError, match="straight line"):
-        optika.systems.AbstractSequentialSystem._denormalize_polar(
-            normalized=na.Cartesian2dVectorArray(0, 0),
-            edge=edge,
-            axis=axis,
-        )
+    assert np.allclose(result.x, na.stack([4 * u.mm, mean.x], axis="_field"))
+    assert np.allclose(result.y, na.stack([-3 * u.mm, mean.y], axis="_field"))
 
 
 def test_coordinates_pupil_must_be_rectangular_or_polar():

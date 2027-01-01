@@ -2549,6 +2549,12 @@ class AbstractSequentialSystem(
         so the center is that of the circle fitted to the samples by
         least squares instead.
 
+        Samples along a straight line have no such circle and keep the mean.
+        The edge of a field position outside the field of view can be one,
+        where :meth:`_edge_polar` holds it inside the box shared by every
+        field position, and the rays of such a position are vignetted
+        wherever they are mapped to.
+
         Parameters
         ----------
         ring
@@ -2567,12 +2573,7 @@ class AbstractSequentialSystem(
         gap = ring[{axis: -1}] - ring[{axis: 0}]
         closed = np.square(gap.length) <= 1e-12 * scale
         straight = det <= 1e-12 * np.square(scale)
-        if np.any(~closed & straight):
-            raise ValueError(
-                "The edge of the pupil is a straight line, which polar pupil "
-                "coordinates cannot interpolate. Polar pupil coordinates need "
-                "each ring of the edge to be an arc of a circle."
-            )
+        fit = ~closed & ~straight
 
         # the circle |p - offset|^2 = constant is linear in `offset`, and
         # the constant drops out of the normal equations since the mean of
@@ -2580,7 +2581,7 @@ class AbstractSequentialSystem(
         r2 = np.square(p.x) + np.square(p.y)
         xr = (p.x * r2).mean(axis)
         yr = (p.y * r2).mean(axis)
-        det = np.where(closed, 1 * na.unit_normalized(det), det)
+        det = np.where(fit, det, 1 * na.unit_normalized(det))
         offset = na.Cartesian2dVectorArray(
             x=(yy * xr - xy * yr) / (2 * det),
             y=(xx * yr - xy * xr) / (2 * det),
@@ -2588,9 +2589,9 @@ class AbstractSequentialSystem(
 
         # the last sample of a closed ring repeats the first, so it is left
         # out of the mean
-        center_closed = ring[{axis: slice(None, -1)}].mean(axis)
+        center_mean = ring[{axis: slice(None, -1)}].mean(axis)
 
-        return np.where(closed, center_closed, mean + offset)
+        return np.where(fit, mean + offset, center_mean)
 
     @classmethod
     def _denormalize_polar(
