@@ -1015,7 +1015,9 @@ class AbstractSequentialSystem(
         ``"polar"`` maps its first component onto the azimuth around the
         outer edge of that entrance pupil and its second onto the distance
         from the inner edge to the outer, so that every ray lands inside the
-        pupil stop.  Which to use depends on the shape of the pupil stop:
+        pupil stop.  It takes each of those edges to be an arc of a circle,
+        as the edges of an annulus or of a sector of one are.
+        Which to use depends on the shape of the pupil stop:
         a pupil which fills its box, such as a rectangle, is sampled evenly
         by the first, while a thin annulus, such as the pupil of a grazing
         incidence telescope, is almost entirely missed by it and is
@@ -2532,6 +2534,65 @@ class AbstractSequentialSystem(
         """
         return (upper - lower) * (normalized + 1) / 2 + lower
 
+    @staticmethod
+    def _center_ring(
+        ring: na.AbstractCartesian2dVectorArray,
+        axis: str,
+    ) -> na.AbstractCartesian2dVectorArray:
+        """
+        The center of the circle which a ring of samples lies along.
+
+        For a ring which closes on itself, with its last sample repeating its
+        first, this is the mean of the samples.  For a ring which does not
+        close, such as the edge of a sector of an annulus, the mean lies near
+        the samples themselves and not near the center of their curvature,
+        so the center is that of the circle fitted to the samples by
+        least squares instead.
+
+        Samples along a straight line have no such circle and keep the mean.
+        The edge of a field position outside the field of view can be one,
+        where :meth:`_edge_polar` holds it inside the box shared by every
+        field position, and the rays of such a position are vignetted
+        wherever they are mapped to.
+
+        Parameters
+        ----------
+        ring
+            The samples of the ring.
+        axis
+            The axis of `ring` along the samples.
+        """
+        mean = ring.mean(axis)
+        p = ring - mean
+        xx = (p.x * p.x).mean(axis)
+        xy = (p.x * p.y).mean(axis)
+        yy = (p.y * p.y).mean(axis)
+        scale = xx + yy
+        det = xx * yy - xy * xy
+
+        gap = ring[{axis: -1}] - ring[{axis: 0}]
+        closed = np.square(gap.length) <= 1e-12 * scale
+        straight = det <= 1e-12 * np.square(scale)
+        fit = ~closed & ~straight
+
+        # the circle |p - offset|^2 = constant is linear in `offset`, and
+        # the constant drops out of the normal equations since the mean of
+        # `p` is zero
+        r2 = np.square(p.x) + np.square(p.y)
+        xr = (p.x * r2).mean(axis)
+        yr = (p.y * r2).mean(axis)
+        det = np.where(fit, det, 1 * na.unit_normalized(det))
+        offset = na.Cartesian2dVectorArray(
+            x=(yy * xr - xy * yr) / (2 * det),
+            y=(xx * yr - xy * xr) / (2 * det),
+        )
+
+        # the last sample of a closed ring repeats the first, so it is left
+        # out of the mean
+        center_mean = ring[{axis: slice(None, -1)}].mean(axis)
+
+        return np.where(fit, mean + offset, center_mean)
+
     @classmethod
     def _denormalize_polar(
         cls,
@@ -2551,7 +2612,10 @@ class AbstractSequentialSystem(
 
         Between the samples of a ring, the ring is interpolated in polar
         coordinates about the center of the outer one, so that a round ring
-        stays round between its samples.  Interpolated along a chord instead,
+        stays round between its samples.  The center is that of the circle
+        which the outer ring lies along, see :meth:`_center_ring`, so each
+        ring is taken to be an arc of a circle about it, whether or not it
+        closes on itself.  Interpolated along a chord instead,
         a ring sampled every 18 degrees would sag by more than half
         the width of the annulus of a grazing-incidence telescope, and the
         rays mapped onto it would miss the pupil stop.
@@ -2571,9 +2635,7 @@ class AbstractSequentialSystem(
         outer = edge[{axis: slice(None, num)}]
         inner = edge[{axis: slice(num, None)}]
 
-        # the last sample of each ring repeats the first, so it is left out
-        # of the center
-        center = outer[{axis: slice(None, -1)}].mean(axis)
+        center = cls._center_ring(outer, axis=axis)
 
         # the position along the rings, in units of their samples, split into
         # the sample before it and the fraction of the way to the next
@@ -7465,7 +7527,9 @@ class SequentialSystem(
     ``"polar"`` maps its first component onto the azimuth around the
     outer edge of that entrance pupil and its second onto the distance
     from the inner edge to the outer, so that every ray lands inside the
-    pupil stop.  Which to use depends on the shape of the pupil stop:
+    pupil stop.  It takes each of those edges to be an arc of a circle,
+    as the edges of an annulus or of a sector of one are.
+    Which to use depends on the shape of the pupil stop:
     a pupil which fills its box, such as a rectangle, is sampled evenly
     by the first, while a thin annulus, such as the pupil of a grazing
     incidence telescope, is almost entirely missed by it and is

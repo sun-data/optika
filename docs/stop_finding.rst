@@ -389,7 +389,11 @@ The machinery is the same, with one substitution at each stage:
   interpolated in polar coordinates about its center rather than along a
   chord, so that a round ring stays round: a chord between samples
   :math:`18^\circ` apart sags by more than half the width of the annulus
-  above, and rays mapped onto it would miss the stop.
+  above, and rays mapped onto it would miss the stop. The center is that of
+  the circle fitted to the samples of the outer ring, so the edge of a sector
+  of an annulus, which does not close on itself, stays round as well. An edge
+  which is not an arc of a circle, such as an ellipse or a polygon, is bent
+  between its samples and is better served by rectangular coordinates.
 
 The cells of a polar grid are not all the same size, and
 :meth:`~optika.systems.AbstractSequentialSystem.area_effective` and
