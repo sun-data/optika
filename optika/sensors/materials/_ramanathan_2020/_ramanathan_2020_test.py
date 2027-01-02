@@ -113,6 +113,182 @@ def test_below_bandgap_quiet(
         function(wavelength=wavelength, temperature=temperature)
 
 
+@pytest.mark.parametrize("temperature", [0, 100, 150, 218.15, 300] * u.K)
+def test_bandgap_moments(temperature: u.Quantity) -> None:
+    """
+    Near the band gap and below it, the quantum yield and the Fano factor are
+    the mean and the variance-to-mean ratio of the distribution of the number
+    of pairs which the Monte Carlo simulation samples, the pair energy is the
+    energy of the photon over that mean, and all of them are found quietly.
+    Below the table no pairs are made, so the yield and the Fano factor
+    are zero and the pair energy is infinite, down to a photon of no energy.
+    """
+    energy = na.linspace(0, 1.3, axis="energy", num=521) * u.eV
+    unit = u.electron / u.photon
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        energy_pair = _ramanathan_2020.energy_pair(energy, temperature)
+        iqy = _ramanathan_2020.quantum_yield_ideal(energy, temperature)
+        fano = _ramanathan_2020.fano_factor(energy, temperature)
+
+    pn = _ramanathan_2020.probability_of_n_pairs(energy, temperature)
+    mean = (pn.inputs * pn.outputs).sum("num_electron")
+    variance = (np.square(pn.inputs) * pn.outputs).sum("num_electron")
+    variance = variance - np.square(mean)
+
+    assert np.allclose(iqy, mean * unit, rtol=1e-12, atol=0)
+    assert np.allclose(fano * mean, variance * unit, rtol=1e-12, atol=1e-15)
+    assert np.all(np.isfinite(fano))
+
+    energy = energy.ndarray.value
+    energy_pair = energy_pair.ndarray.value
+    iqy = iqy.ndarray.value
+    fano = fano.ndarray.value
+    made = iqy > 0
+    assert np.allclose(energy_pair[made] * iqy[made], energy[made], rtol=1e-12)
+    assert np.all(np.isinf(energy_pair[~made]))
+
+    # the yield rises from none below the table to one pair above the gap,
+    # and a fraction of the photons in between make a pair
+    below = energy < 1.1
+    assert np.all(iqy[below] == 0)
+    assert np.all(fano[below] == 0)
+    assert np.all(np.diff(iqy) >= 0)
+    assert np.isclose(iqy[~0], 1)
+    assert np.any((0 < iqy) & (iqy < 0.99))
+
+    # a photon which makes one pair with a probability has a Fano factor
+    # of one minus that probability
+    assert np.allclose(fano[iqy > 0], 1 - iqy[iqy > 0])
+
+
+@pytest.mark.parametrize(
+    argnames="function",
+    argvalues=[
+        _ramanathan_2020.energy_pair,
+        _ramanathan_2020.quantum_yield_ideal,
+        _ramanathan_2020.fano_factor,
+    ],
+)
+@pytest.mark.parametrize("uncertain", ["temperature", "wavelength"])
+def test_bandgap_uncertain(
+    function: Callable[..., na.AbstractScalar],
+    uncertain: str,
+) -> None:
+    """
+    An uncertain temperature or energy of the photon gives the value of its
+    nominal value and of each sample of its distribution on its own,
+    whether all, some or none of them lie between the last energy of the
+    table at which no pairs are made and the first at which they are.
+    """
+    axis = na.UncertainScalarArray.axis_distribution
+    kwargs = dict(wavelength=1.07 * u.um, temperature=250 * u.K)
+    samples = dict(
+        temperature=[
+            [240, 250, 260, 270] * u.K,
+            [240, 250, 260, 300] * u.K,
+            [300, 310, 320, 330] * u.K,
+        ],
+        wavelength=[
+            [1.12, 1.14, 1.16, 1.18] * u.eV,
+            [1.0, 1.14, 1.16, 1.3] * u.eV,
+            [1.5, 2.0, 2.5, 3.0] * u.eV,
+        ],
+    )
+
+    for distribution in samples[uncertain]:
+        nominal = distribution[1]
+        value = na.UncertainScalarArray(
+            nominal=nominal,
+            distribution=na.ScalarArray(distribution, axes=axis),
+        )
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            result = function(**(kwargs | {uncertain: value}))
+
+        assert isinstance(result, na.AbstractUncertainScalarArray)
+        expected = function(**(kwargs | {uncertain: nominal}))
+        assert result.nominal == expected
+        for i, sample in enumerate(distribution):
+            expected = function(**(kwargs | {uncertain: sample}))
+            assert result.distribution[{axis: i}] == expected
+
+
+@pytest.mark.parametrize("temperature", [218.15, 300] * u.K)
+def test_electrons_measured_bandgap(temperature: u.Quantity) -> None:
+    """
+    The Monte Carlo simulation makes no pair of a photon below the table,
+    and one pair of the tabulated fraction of the photons near the band gap,
+    so the electrons it measures per absorbed photon are the quantum yield
+    if all of the charge is collected.
+    """
+    axis_xy = ("pixel_x", "pixel_y")
+    wavelength = na.ScalarArray(
+        ndarray=[1.0, 1.05, 1.08, 1.1, 1.2, 2.0] * u.um,
+        axes="wavelength",
+    )
+    photons = na.broadcast_to(100 * u.photon, dict(pixel_x=64, pixel_y=64))
+    photons = photons.astype(int)
+
+    result = _ramanathan_2020.electrons_measured(
+        photons_absorbed=photons,
+        wavelength=wavelength,
+        thickness_implant=0 * u.um,
+        temperature=temperature,
+        axis_xy=axis_xy,
+    )
+
+    iqy = _ramanathan_2020.quantum_yield_ideal(wavelength, temperature)
+    iqy = iqy.ndarray.value
+    assert np.any((0 < iqy) & (iqy < 1))
+    assert np.any(iqy == 0)
+
+    # no photon here makes more than one pair
+    result = result.ndarray_aligned(("wavelength",) + axis_xy).value
+    assert np.all(result >= 0)
+    assert np.all(result <= 100)
+    assert np.all(result[iqy == 0] == 0)
+
+    # the mean of 409,600 photons, each of which makes a pair with a
+    # probability, is within 0.0008 of that probability at one sigma
+    assert np.allclose(result.mean((1, 2)) / 100, iqy, rtol=0, atol=6e-3)
+
+
+@pytest.mark.parametrize("temperature", [218.15, 300] * u.K)
+def test_noise_bandgap(temperature: u.Quantity) -> None:
+    """
+    A Poisson number of photons, each of which makes one pair with a
+    probability, gives a Poisson number of electrons, so near the band gap
+    the variance-to-mean ratio of the signal is one if all of the charge is
+    collected, and the variance of a pixel per absorbed photon is the
+    quantum yield.
+    """
+    wavelength = na.linspace(1.08, 1.115, axis="wavelength", num=8) * u.um
+    kwargs = dict(
+        wavelength=wavelength,
+        cce_backsurface=1,
+        temperature=temperature,
+    )
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        vmr = optika.sensors.vmr_signal(**kwargs)
+        covariance = optika.sensors.covariance_signal(
+            axis_x="kernel_x",
+            axis_y="kernel_y",
+            **kwargs,
+        )
+
+    iqy = _ramanathan_2020.quantum_yield_ideal(wavelength, temperature)
+    assert np.all((0 * iqy.unit < iqy) & (iqy < 1 * iqy.unit))
+    assert np.allclose(vmr, 1 * u.electron)
+
+    variance = covariance.outputs.sum(("kernel_x", "kernel_y"))
+    assert np.allclose(variance, iqy * u.electron)
+
+
 @pytest.mark.parametrize("temperature", _temperture)
 def test_fano_factor_inf(
     temperature: u.Quantity | na.AbstractScalar,
